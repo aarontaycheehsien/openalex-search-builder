@@ -5,7 +5,7 @@ This module does not implement filesystem permissions or launch another agent.
 """
 from pathlib import Path
 
-from .api import Error, now, work_id
+from .api import Error, normalize_query, now, work_id
 from .records import discovered_ids, wilson
 from .store import Run, digest
 
@@ -46,7 +46,8 @@ def split_holdouts(run, development, seed=42):
             conflicts.add(wid)
             continue
         batch = run.get("discovery/" + event["discovery"])
-        if batch["route"] == "neighbors" and wid in records and records[wid]["role"] in ("relevant", "validation") and records[wid]["work"]:
+        if (batch["route"] == "neighbors" and batch.get("direction") != "related"
+                and wid in records and records[wid]["role"] in ("relevant", "validation") and records[wid]["work"]):
             included.add(wid)
     # Exclude candidates already seen by the builder, and conflicting screening decisions.
     eligible = sorted(included - conflicts - seen_ids(other),
@@ -84,7 +85,7 @@ def score_holdouts(run, api, report_path):
         raise Error("Report eligibility differs from the sealed allocation.")
     query = other.get("reports/" + dest.name + "/final-query")
     final = archive["evaluation"]["final"]
-    if query != final["oqo"]:
+    if normalize_query(query) != normalize_query(final["oqo"]):
         raise Error("The delivered query does not match the validation archive.")
     seen = seen_ids(other) | set(archive["records"])
     original = set(sealed["validation_ids"])

@@ -390,7 +390,7 @@ def dispatch(run, api, a):
             raise Error("--added and --removed draw five times --size from the search; use --size 20 or less.")
         return discover(run, api, a)
     if a.action == "neighbors":
-        if not a.all and a.size < 1:
+        if a.size < 1:
             raise Error("--size must be at least 1.")
         if a.max_pages is not None and a.max_pages < 1:
             raise Error("--max-pages must be at least 1.")
@@ -400,24 +400,32 @@ def dispatch(run, api, a):
         if not re.fullmatch(r"[0-9a-f]{32}", a.discovery):
             raise Error("Invalid discovery ID.")
         data = run.get("discovery/" + a.discovery)
-        wid = a.work_id.upper()
+        wid = re.sub(r"^https?://(?:api\.)?openalex\.org/(?:works/)?", "", a.work_id.strip().rstrip("/"), flags=re.I).upper()
         if wid not in {r["id"] for r in data["rows"]}:
             raise Error("This candidate is absent from the discovery batch.")
         decisions = run.get("screening") if (run.root / "screening.json").exists() else {}
         if a.role and a.decision != "include":
             raise Error("--role is only valid with an include decision.")
-        if a.role and wid in records and records[wid]["role"] != a.role:
-            raise Error("This record already has a different role; do not relabel an exposed development work.")
+        target_role = a.role or "relevant"
+        existing_key = wid if wid in records else next(
+            (k for k, r in records.items() if wid in {str(x).upper() for x in r.get("aliases", [])}), None
+        )
+        if a.decision == "include" and existing_key:
+            existing_role = records[existing_key]["role"]
+            if (a.role and existing_role != a.role) or (not a.role and existing_role not in DEVELOPMENT):
+                raise Error("This record already has a different role; do not relabel an exposed development work.")
         event = {"work_id": wid, "discovery": a.discovery, "decision": a.decision, "reason": a.reason}
         if a.role:
             event["role"] = a.role
         key = a.discovery + "/" + wid
         if key in decisions and decisions[key] != event:
             raise Error("This candidate already has a decision in this batch.")
-        if a.decision == "include" and wid not in records:
-            added = add(api, records, wid, a.role or "relevant", "screened from " + key + ": " + a.reason)
+        if a.decision == "include" and existing_key is None:
+            added = add(api, records, wid, target_role, "screened from " + key + ": " + a.reason)
             if not added["work_id"]:
                 raise Error("The screened work could not be resolved. Retry after checking its ID.")
+            if added["work_id"] != wid:
+                event["canonical_work_id"] = added["work_id"]
             run.put("records", records)
         decisions[key] = event
         run.put("screening", decisions)
@@ -426,6 +434,7 @@ def dispatch(run, api, a):
 
 
 def main(argv=None, *, load_env=False):
+    import sqlite3
     p = parser()
     a = p.parse_args(argv)
     if a.action != "doctor" and a.workspace is None:
@@ -455,6 +464,6 @@ def main(argv=None, *, load_env=False):
         message = f"{a.action}: {exc.filename} does not exist. Run the step that creates it first."
         print(json.dumps({"error": message}, ensure_ascii=False), file=sys.stderr)
         return 1
-    except (ValueError, TypeError, OSError) as exc:
+    except (ValueError, TypeError, OSError, sqlite3.Error) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1

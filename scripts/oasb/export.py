@@ -19,6 +19,23 @@ RIS_TYPES = {"article": "JOUR", "review": "JOUR", "letter": "JOUR", "editorial":
              "report": "RPRT", "conference-paper": "CPAPER"}
 
 
+def record_authors(record):
+    return [name for a in (record.get("authorships") or [])
+            if isinstance(a, dict)
+            and (name := ((a.get("author") or {}).get("display_name") or a.get("raw_author_name") or "").strip())]
+
+
+def record_issns(record):
+    source = (record.get("primary_location") or {}).get("source") or {}
+    raw = source.get("issn") or ([source["issn_l"]] if source.get("issn_l") else [])
+    return [s.strip() for s in raw if isinstance(s, str) and s.strip()]
+
+
+def record_keywords(record):
+    return [name for k in (record.get("keywords") or [])
+            if isinstance(k, dict) and (name := (k.get("display_name") or "").strip())]
+
+
 def row(record):
     location = record.get("primary_location") or {}
     source = location.get("source") or {}
@@ -26,18 +43,19 @@ def row(record):
     pmid = str((record.get("ids") or {}).get("pmid") or "").rsplit("/", 1)[-1]
     return {
         "id": work_id(record), "doi": record.get("doi") or "", "title": record.get("display_name") or "",
-        "authors": "; ".join((a.get("author") or {}).get("display_name") or "" for a in record.get("authorships") or []),
+        "authors": "; ".join(record_authors(record)),
         "year": record.get("publication_year") or "", "date": record.get("publication_date") or "",
         "type": record.get("type") or "", "source": source.get("display_name") or "",
         "volume": biblio.get("volume") or "", "issue": biblio.get("issue") or "",
         "first_page": biblio.get("first_page") or "", "last_page": biblio.get("last_page") or "",
         "abstract": abstract(record), "url": location.get("landing_page_url") or record.get("doi") or record.get("id"),
         "language": record.get("language") or "", "pmid": pmid,
-        "issn": "; ".join(source.get("issn") or ([source["issn_l"]] if source.get("issn_l") else [])),
+        "issn": "; ".join(record_issns(record)),
         "publisher": source.get("host_organization_name") or "",
-        "keywords": "; ".join(k.get("display_name") or "" for k in record.get("keywords") or [] if k.get("display_name")),
-        "is_xpac": record.get("is_xpac", ""),
-        "is_pulled": record.get("is_pulled", ""), "is_retracted": record.get("is_retracted", ""),
+        "keywords": "; ".join(record_keywords(record)),
+        "is_xpac": "" if record.get("is_xpac") is None else record.get("is_xpac"),
+        "is_pulled": "" if record.get("is_pulled") is None else record.get("is_pulled"),
+        "is_retracted": "" if record.get("is_retracted") is None else record.get("is_retracted"),
     }
 
 
@@ -83,16 +101,19 @@ def render(db, folder, complete):
                 rf.write(ris("DO", r["doi"].removeprefix("https://doi.org/")))
             if r["pmid"]:
                 rf.write(ris("AN", "PMID:" + r["pmid"]))
-            for author in r["authors"].split("; ") if r["authors"] else []:
+            for author in record_authors(record):
                 # Display names as OpenAlex gives them: reversing to "Last, First" would guess wrongly for
                 # many names, and reference managers parse either order.
                 rf.write(ris("AU", author))
-            for tag, key in [("SN", "issn"), ("KW", "keywords")]:
-                for value in r[key].split("; ") if r[key] else []:
+            for tag, values in [("SN", record_issns(record)), ("KW", record_keywords(record))]:
+                for value in values:
                     rf.write(ris(tag, value))
             if r["publisher"]:
                 rf.write(ris("PB", r["publisher"]))
             rf.write("ER  - \n\n")
+    if complete:
+        for ext in (".csv", ".ris", ".jsonl"):
+            (folder / ("results.partial" + ext)).unlink(missing_ok=True)
     return {p.name: sha256(p) for p in paths}
 
 
@@ -214,10 +235,10 @@ def estimate(run, api, report_id=None, rescue=False):
             changed = normalize_query(parsed["oqo"]) != normalize_query(q["oqo"])
             per_request, basis = request_cost(q["oqo"], None if changed else parsed.get("check"))
         changed_any |= changed
-        pages = max(1, math.ceil(q["count"] / PAGE_SIZE))
+        pages = math.ceil(q["count"] / PAGE_SIZE) if ("ids" in q and q["count"] == 0) else max(1, math.ceil(q["count"] / PAGE_SIZE))
         if state is None:
             remaining = pages
-        elif state["complete"] or i < state.get("query_index", 0):
+        elif state["complete"] or i < state.get("query_index", 0) or pages == 0:
             remaining = 0
         elif i == state.get("query_index", 0):
             remaining = max(1, math.ceil(max(q["count"] - state.get("received_in_query", state["received"]), 0) / PAGE_SIZE))

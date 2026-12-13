@@ -118,7 +118,10 @@ def independence(run, records):
 
 def abstract(work):
     index = work.get("abstract_inverted_index") or {}
-    return " ".join(w for _, w in sorted((pos, word) for word, positions in index.items() for pos in positions))
+    return " ".join(w for _, w in sorted(
+        (pos, word) for word, positions in index.items()
+        if isinstance(positions, list) for pos in positions if isinstance(pos, int)
+    ))
 
 
 def mining(records):
@@ -193,17 +196,19 @@ def evaluation_pair(run, flag):
     return earlier[-1][0], current
 
 
-def sample_added(run, api, args, protected, window):
+def sample_added(run, api, args, protected):
     """A random sample of the records the latest evaluated revision added: drawn from the current search,
     keeping those the previous evaluation's search does not retrieve. Screen it to judge a broadening."""
     previous, current = evaluation_pair(run, "--added")
+    prev_pulled = (previous.get("pulled") or {}).get("include_pulled", api.include_pulled)
+    curr_pulled = (current.get("pulled") or {}).get("include_pulled", api.include_pulled)
     draw = min(100, args.size * 5)
-    obj = windowed(dict(current["final"]["oqo"]), window)
+    obj = dict(current["final"]["oqo"])
     obj.update(sample=draw, seed=str(args.seed))
-    result = api.run(obj, draw, DISCOVERY_FIELDS)
+    result = api.run(obj, draw, DISCOVERY_FIELDS, include_pulled=curr_pulled)
     drawn = [w for w in result["rows"] if work_id(w) not in protected]
     hidden = sorted({work_id(w) for w in result["rows"]} & protected)
-    old = api.members(previous["final"]["oqo"], [work_id(w) for w in drawn]) if drawn else set()
+    old = api.members(previous["final"]["oqo"], [work_id(w) for w in drawn], include_pulled=prev_pulled) if drawn else set()
     added = [w for w in drawn if work_id(w) not in old]
     rows = [{"id": work_id(w), "title": w.get("display_name"), "year": w.get("publication_year"),
              "abstract": abstract(w)} for w in added[:args.size]]
@@ -218,18 +223,22 @@ def sample_added(run, api, args, protected, window):
                     "Screen them: keep the broadening only if some are eligible."}
 
 
-def sample_removed(run, api, args, protected, window):
+def sample_removed(run, api, args, protected):
     """A random sample of the records the latest evaluated revision dropped: drawn from the previous search,
     keeping those the current evaluation's search no longer retrieves. Screen it to check whether narrowing lost
     eligible works."""
     previous, current = evaluation_pair(run, "--removed")
+    prev_pulled = (previous.get("pulled") or {}).get("include_pulled", api.include_pulled)
+    curr_pulled = (current.get("pulled") or {}).get("include_pulled", api.include_pulled)
     draw = min(100, args.size * 5)
-    obj = windowed(dict(previous["final"]["oqo"]), window)
+    # Keep previous["final"]["oqo"]'s own date limits rather than intersecting with the current window,
+    # so records dropped by tightening from_date/to_date are sampled too.
+    obj = dict(previous["final"]["oqo"])
     obj.update(sample=draw, seed=str(args.seed))
-    result = api.run(obj, draw, DISCOVERY_FIELDS)
+    result = api.run(obj, draw, DISCOVERY_FIELDS, include_pulled=prev_pulled)
     drawn = [w for w in result["rows"] if work_id(w) not in protected]
     hidden = sorted({work_id(w) for w in result["rows"]} & protected)
-    kept = api.members(current["final"]["oqo"], [work_id(w) for w in drawn]) if drawn else set()
+    kept = api.members(current["final"]["oqo"], [work_id(w) for w in drawn], include_pulled=curr_pulled) if drawn else set()
     removed = [w for w in drawn if work_id(w) not in kept]
     rows = [{"id": work_id(w), "title": w.get("display_name"), "year": w.get("publication_year"),
              "abstract": abstract(w)} for w in removed[:args.size]]
@@ -334,7 +343,7 @@ def discover(run, api, args):
 
         if args.direction == "related":   # OpenAlex never returns more than 10 related works
             fetch_all = False
-            args.size = min(args.size or RELATED_MAX, RELATED_MAX)
+            args.size = min(max(1, args.size) if args.size else RELATED_MAX, RELATED_MAX)
         notes = [RELATED_NOTE if args.direction == "related" else LINK_NOTE]
         if skipped:
             label = "matched references" if needed == "referenced_works_count" else "citations"
@@ -357,7 +366,7 @@ def discover(run, api, args):
         # Multi-seed snowballing: fetch per seed, deduplicate, and rank co-cited/multi-linked candidates first.
         per_seed_limit = None if fetch_all else max(args.size, 50)
         seed_set = set(wids)
-        merged, seed_links = {}, {}
+        merged, matched_by_candidate = {}, {}
         total_pages, all_complete, per_seed_totals = 0, True, {}
         for wid in wids:
             s_rows, s_total, s_pages, s_cursor, _, _ = fetch_seed(wid, per_seed_limit)
@@ -370,12 +379,12 @@ def discover(run, api, args):
                     continue
                 if r_id not in merged:
                     merged[r_id] = row
-                    seed_links[r_id] = []
-                if wid not in seed_links[r_id]:
-                    seed_links[r_id].append(wid)
+                    matched_by_candidate[r_id] = []
+                if wid not in matched_by_candidate[r_id]:
+                    matched_by_candidate[r_id].append(wid)
         ranked = []
         for r_id, row in merged.items():
-            ranked.append(dict(row, matched_seeds=seed_links[r_id], seed_count=len(seed_links[r_id])))
+            ranked.append(dict(row, matched_seeds=matched_by_candidate[r_id], seed_count=len(matched_by_candidate[r_id])))
         ranked.sort(key=lambda r: (-r["seed_count"], -(r["year"] or 0), r["id"]))
         rows = ranked if fetch_all else ranked[:args.size]
         data = {"at": now(), "route": "neighbors", "direction": args.direction, "route_kind": route_kind(args.direction),
@@ -389,9 +398,9 @@ def discover(run, api, args):
                 "usage": {"credits_reported": api.credits, "usd_reported": round(api.cost_usd, 6)}}
 
     if getattr(args, "added", False):
-        return sample_added(run, api, args, protected, window)
+        return sample_added(run, api, args, protected)
     if getattr(args, "removed", False):
-        return sample_removed(run, api, args, protected, window)
+        return sample_removed(run, api, args, protected)
     if getattr(args, "from_strategy", False):
         check(strategy)
         query, expected = final_query(strategy)

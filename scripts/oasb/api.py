@@ -235,7 +235,7 @@ class API:
 
     def members(self, query, ids, include_pulled=None, batch_size=100):
         hits = set()
-        ordered = sorted(set(ids))
+        ordered = sorted({str(i).upper() for i in ids})
         for start in range(0, len(ordered), batch_size):
             batch = ordered[start:start + batch_size]
             choices = [{"column_id": "ids.openalex", "value": wid} for wid in batch]

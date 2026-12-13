@@ -186,8 +186,9 @@ def score(case, folder, api, report_dir=None, reference=False, with_rescue=False
         if any(identifier(a) in given for a in row["ids"]):
             seed_works.add(wid)
         known.add(wid)
-    # Only indexed records published by the stated cutoff belong in conditional recall.
-    dated = api.members({"get_rows": "works", "filter_rows": [
+    # Only indexed records published by the stated cutoff belong in conditional recall (check across all corpora so
+    # expansion-corpus gold works are not misclassified as outside_date_bound when scoring corpus='all' strategies).
+    dated = api.members({"get_rows": "works", "corpus": "all", "filter_rows": [
         {"column_id": "to_publication_date", "value": case["to_date"]}]}, known, include_pulled=True)
     excluded = sorted(known - dated)
     # Under the default view a pulled gold work cannot be retrieved: report it, don't score it.

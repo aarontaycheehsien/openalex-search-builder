@@ -151,11 +151,17 @@ def unlinked_references(api, records):
     return lines
 
 
-def estimate(run, api, dest, final_oqo, strategy, direction, method, min_links=1, keywords_gate=False):
+def estimate(run, api, dest, final_oqo, strategy, direction, method, topics=None, min_links=1, keywords_gate=False):
     """Expected credits for a rescue, without running it. The reference pass is exact when an export exists."""
-    parts, total = [], 0
+    from .strategy import topic_ids
+    if topics:
+        topic_ids(topics)
+    no_abs_check_credits, _ = request_cost(final_oqo, None)
+    parts, total = [], no_abs_check_credits
     for part in DIRECTIONS[direction]:
         if part == "cited-by" and method == "references":
+            # Validate gate offline/free too so invalid strategies/topics fail before estimating.
+            rescue_gate(strategy, topics, keywords_gate=keywords_gate)
             source = export_source(run, dest)
             if source:
                 with source.open(encoding="utf-8") as f:
@@ -171,10 +177,10 @@ def estimate(run, api, dest, final_oqo, strategy, direction, method, min_links=1
             else:
                 delivered_count = json.loads((dest / "validation.json").read_text(encoding="utf-8"))["evaluation"]["final"]["count"]
                 cited = delivered_count * REFS_PER_WORK
-                if min_links > 1:
+                if min_links > 1 and cited:
                     cited = max(1, cited // (min_links * 2))
                 per_page, _ = request_cost(final_oqo, None)
-                paging = math.ceil(delivered_count / PAGE_SIZE) * per_page
+                paging = math.ceil(delivered_count / PAGE_SIZE) * per_page if delivered_count else 0
                 basis = f"no export: paging the delivered search, and about {REFS_PER_WORK} cited works per delivered work"
             lookups = math.ceil(cited / LOOKUP)
             gate = math.ceil(cited * NO_ABSTRACT_SHARE / LOOKUP) * 10
@@ -184,14 +190,14 @@ def estimate(run, api, dest, final_oqo, strategy, direction, method, min_links=1
                           "lookup_credits": lookups, "gate_credits_estimate": gate, "credits": credits, "basis": basis
                           + f"; gate cost assumes {NO_ABSTRACT_SHARE:.0%} of cited works lack an abstract"})
         else:
-            parsed = api.validate(rescue_oql(strategy, direction=part, keywords_gate=keywords_gate))
+            parsed = api.validate(rescue_oql(strategy, direction=part, topics=topics, keywords_gate=keywords_gate))
             check = parsed.get("check") or {}
-            credits = (check.get("cost") or {}).get("credits")
+            credits, cost_basis = request_cost(parsed["oqo"], check)
             parts.append({"direction": part, "method": "walk", "credits": credits, "time_estimate": check.get("estimate"),
-                          "basis": "OpenAlex's cost check for one execution (exporting re-runs it for every page)"})
-            credits = credits or 0
+                          "basis": cost_basis + " (exporting re-runs it for every page)"})
         total += credits
-    return {"report": dest.name, "estimate": True, "parts": parts, "estimated_credits": total,
+    return {"report": dest.name, "estimate": True, "final_no_abstract_check_credits": no_abs_check_credits,
+            "parts": parts, "estimated_credits": total,
             "estimated_usd": round(total * USD_PER_CREDIT, 4),
             "note": "Nothing was run. Single-work lookups (reference lines) are free and not counted."}
 
@@ -216,7 +222,7 @@ def rescue(run, api, report_id=None, direction="cited-by", topics=None, method="
     corpus = strategy.get("corpus", "core")
     final_count = ev["final"]["count"]
     if estimate_only:
-        return estimate(run, api, dest, final_oqo, strategy, direction, method,
+        return estimate(run, api, dest, final_oqo, strategy, direction, method, topics=topics,
                         min_links=min_links, keywords_gate=keywords_gate)
     if final_count > MAX_SET_WORKS and method == "walk":
         raise Error(f"Delivered query has {final_count:,} works, exceeding OpenAlex's {MAX_SET_WORKS:,}-work set limit.")
@@ -227,7 +233,7 @@ def rescue(run, api, report_id=None, direction="cited-by", topics=None, method="
     final_no_abs = api.run(no_abs_oqo)["count"]
     final_no_abs_pct = round(100 * final_no_abs / final_count, 1) if final_count else 0.0
 
-    records = archive.get("records") or run.get("records")
+    records = archive["records"] if isinstance(archive.get("records"), dict) else run.get("records")
     resolved_ids = {k for k, v in records.items() if v.get("work")}
     dev_ids = {k for k, v in records.items() if v.get("role") in DEVELOPMENT and v.get("work")}
     final_hits = set(ev["final"]["hits"])

@@ -13,14 +13,21 @@ TOKEN = re.compile(r"[\w][\w*?'-]*", re.UNICODE)
 WORD = re.compile(r"[\w][\w'-]*", re.UNICODE)
 
 
-SHORT_WILDCARD = re.compile(r'(?:^|[\s"])[^\s"*]{0,2}\*')
+def has_short_wildcard(text):
+    """OpenAlex splits on whitespace and hyphens and requires >=3 literal chars before '*'."""
+    for part in re.split(r'[\s"-]+', text):
+        if "*" in part:
+            prefix = part.split("*", 1)[0].replace("?", "")
+            if len(prefix) < 3:
+                return True
+    return False
 
 
 def wildcards(term):
-    """Refuse the wildcard forms OpenAlex rejects (verified 2026-11-25), before any API call."""
-    if "*" not in term:
+    """Refuse the wildcard forms OpenAlex rejects (verified 2026-11-25 & 2026-12-13), before any API call."""
+    if "*" not in term and "?" not in term:
         return term
-    if SHORT_WILDCARD.search(term):
+    if has_short_wildcard(term):
         raise Error(f"A wildcard needs at least three leading characters, as OpenAlex requires: {term!r}")
     if term.startswith("stemmed "):
         raise Error(f"Wildcards run on exact text, so OpenAlex rejects them in a stemmed phrase. Drop \"stemmed\": {term!r}")
@@ -51,11 +58,14 @@ def near_term(term):
     for w in words:
         if '"' in w or "\n" in w:
             raise Error("Write proximity words without quotes; set exact for unstemmed matching.")
-        if not exact and not WORD.fullmatch(w):
-            raise Error(f"Stemmed proximity takes single words. Set exact: true for phrases or wildcards: {w!r}")
+        if not exact:
+            if not WORD.fullmatch(w):
+                raise Error(f"Stemmed proximity takes single words. Set exact: true for phrases or wildcards: {w!r}")
+            if w.upper() in {"AND", "OR", "NOT"}:
+                raise Error(f"Boolean keyword {w!r} cannot be used unquoted in proximity; set exact: true: {w!r}")
         if exact and not re.fullmatch(r"[\w][\w*?' -]*", w):
             raise Error(f"Unsupported characters in proximity term: {w!r}")
-        if re.search(r"(?:^|\s)[^\s*]{0,2}\*", w):
+        if has_short_wildcard(w):
             raise Error(f"A wildcard needs at least three leading characters: {w!r}")
     items = [f'"{w}"' if exact else w for w in words]
     listed = " and ".join(items) if len(items) == 2 else ", ".join(items[:-1]) + ", and " + items[-1]
@@ -181,7 +191,7 @@ def parse_combine(text, names):
     tree = expr()
     if peek() is not None:
         raise Error(f"Unexpected {peek()!r} in combine.")
-    used = set(re.findall(r"[A-Za-z][\w-]*", text)) - {"and", "or", "AND", "OR", "And", "Or"}
+    used = tree_ids(tree)
     if used != set(names):
         raise Error("combine must reference every search block exactly as the strategy defines them: "
                     + ", ".join(sorted(set(names) - used)) + " missing.")
@@ -447,12 +457,29 @@ def lint(strategy):
     }
 
 
+def rescue_limits(limits):
+    limits = dict(limits or {})
+    if limits.get("has_abstract") is True:
+        raise Error("Cannot run no-abstract rescue when strategy limits require has_abstract: true.")
+    limits.pop("has_abstract", None)
+    return limits
+
+
 def gate_blocks(blocks, keywords_gate=False):
-    """Upgrade title / title-abstract blocks to title-abstract-keywords when rescuing abstract-less works."""
-    if not keywords_gate:
-        return blocks
-    return [dict(b, field="title-abstract-keywords") if b.get("field", "title-abstract") in {"title", "title-abstract"} else b
-            for b in blocks]
+    """Prepare search blocks for the outer no-abstract rescue gate: strip per-block has_abstract
+    (since `it doesn't have an abstract` already governs the outer query) and optionally upgrade
+    title / title-abstract fields to title-abstract-keywords."""
+    out = []
+    for raw in blocks:
+        b = {k: v for k, v in raw.items() if k != "has_abstract"}
+        if not b.get("terms") and "topics" not in b and "any_topics" not in b:
+            continue
+        if keywords_gate and b.get("field", "title-abstract") in {"title", "title-abstract"}:
+            b["field"] = "title-abstract-keywords"
+        out.append(b)
+    if not out:
+        raise Error("Strategy has no text or topic terms to form a rescue gate; pass --topic.")
+    return out
 
 
 def rescue_oql(strategy, direction="both", topics=None, keywords_gate=False, any_topic=False):
@@ -466,6 +493,7 @@ def rescue_oql(strategy, direction="both", topics=None, keywords_gate=False, any
     if direction not in {"cited-by", "citing", "both"}:
         raise Error("Rescue direction must be cited-by, citing, or both.")
     blocks, ex, limits = core(strategy), excluded(strategy), strategy.get("limits", {})
+    outer_limits = rescue_limits(limits)
     corpus = strategy.get("corpus", "core")
     # The nested set must be written as a full `get works <corpus> where` query: OpenAlex
     # silently drops a corpus written as `(works (all corpora) where ...)`.
@@ -476,21 +504,29 @@ def rescue_oql(strategy, direction="both", topics=None, keywords_gate=False, any
         rel = f"it cites a work in the set {set_expr}"
     else:
         rel = f"(it's cited by a work in the set {set_expr} or it cites a work in the set {set_expr})"
-    gblocks = gate_blocks(blocks, keywords_gate)
-    gate = topic_clause(topics, any_topic=any_topic) if topics else "(" + " or ".join(clause(b) for b in gblocks) + ")"
-    clauses = ["it doesn't have an abstract", gate, rel, *limit_clauses(limits).values()]
+    if topics:
+        gate = topic_clause(topics, any_topic=any_topic)
+    else:
+        gblocks = gate_blocks(blocks, keywords_gate)
+        gate = "(" + " or ".join(clause(b) for b in gblocks) + ")"
+    clauses = ["it doesn't have an abstract", gate, rel, *limit_clauses(outer_limits).values()]
     return "get works" + CORPORA[corpus] + " where " + " and ".join(clauses)
 
 
 def rescue_expectation(strategy, direction="both", topics=None):
     """Leaf count and words the translated rescue query must keep (see check_translation)."""
     blocks, ex, limits = core(strategy), excluded(strategy), strategy.get("limits", {})
+    outer_limits = rescue_limits(limits)
     sets = 2 if direction == "both" else 1
-    gate_leaves = len(topic_ids(topics)) if topics else sum(block_leaves(b) for b in blocks)
-    gate_tokens = [t for tid in topic_ids(topics) for t in tokens(tid)] if topics else \
-        [t for b in blocks for t in block_tokens(b)]
-    count = 1 + gate_leaves + sets * expected_leaves(blocks, limits, ex) + limit_leaves(limits)
-    words = tokens(False) + gate_tokens + sets * expected_tokens(blocks, limits, ex) + limit_tokens(limits)
+    if topics:
+        gate_leaves = len(topic_ids(topics))
+        gate_tokens = [t for tid in topic_ids(topics) for t in tokens(tid)]
+    else:
+        gblocks = gate_blocks(blocks)
+        gate_leaves = sum(block_leaves(b) for b in gblocks)
+        gate_tokens = [t for b in gblocks for t in block_tokens(b)]
+    count = 1 + gate_leaves + sets * expected_leaves(blocks, limits, ex) + limit_leaves(outer_limits)
+    words = tokens(False) + gate_tokens + sets * expected_tokens(blocks, limits, ex) + limit_tokens(outer_limits)
     return count, words
 
 
@@ -498,11 +534,16 @@ def rescue_gate(strategy, topics=None, keywords_gate=False, any_topic=False):
     """The rescue gate alone (no abstract, any-block or topic gate, limits), for checking candidate IDs found
     from reference lists. Returns the OQL, its leaf count and the words it must keep (see check_translation)."""
     check(strategy)
-    blocks, limits = gate_blocks(core(strategy), keywords_gate), strategy.get("limits", {})
-    gate = topic_clause(topics, any_topic=any_topic) if topics else "(" + " or ".join(clause(b) for b in blocks) + ")"
+    outer_limits = rescue_limits(strategy.get("limits", {}))
+    if topics:
+        gate = topic_clause(topics, any_topic=any_topic)
+        gate_leaves = len(topic_ids(topics))
+        gate_tokens = [t for tid in topic_ids(topics) for t in tokens(tid)]
+    else:
+        blocks = gate_blocks(core(strategy), keywords_gate)
+        gate = "(" + " or ".join(clause(b) for b in blocks) + ")"
+        gate_leaves = sum(block_leaves(b) for b in blocks)
+        gate_tokens = [t for b in blocks for t in block_tokens(b)]
     query = ("get works" + CORPORA[strategy.get("corpus", "core")] + " where "
-             + " and ".join(["it doesn't have an abstract", gate, *limit_clauses(limits).values()]))
-    gate_leaves = len(topic_ids(topics)) if topics else sum(block_leaves(b) for b in blocks)
-    gate_tokens = [t for tid in topic_ids(topics) for t in tokens(tid)] if topics else \
-        [t for b in blocks for t in block_tokens(b)]
-    return query, 1 + gate_leaves + limit_leaves(limits), tokens(False) + gate_tokens + limit_tokens(limits)
+             + " and ".join(["it doesn't have an abstract", gate, *limit_clauses(outer_limits).values()]))
+    return query, 1 + gate_leaves + limit_leaves(outer_limits), tokens(False) + gate_tokens + limit_tokens(outer_limits)

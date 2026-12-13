@@ -45,7 +45,7 @@ def full_eval_queries(strategy):
     return list(dict.fromkeys(queries))
 
 
-def delivery_estimate(strategy, records, abstract_stats=False):
+def delivery_estimate(strategy, records, abstract_stats=False, irrelevant_count=0):
     """Estimated credits and USD for `report` (which re-executes a full uncached evaluation)."""
     queries = full_eval_queries(strategy)
     n_ids = sum(1 for v in records.values() if v.get("work"))
@@ -55,7 +55,10 @@ def delivery_estimate(strategy, records, abstract_stats=False):
         per_call = 10 if " has (" in q else 1
         credits += per_call * (1 + batches)
     final_q = queries[0]
-    credits += 10 if " has (" in final_q else 1   # opposite include_pulled count
+    final_cost = 10 if " has (" in final_q else 1
+    credits += final_cost   # direct is_pulled:true count on final query
+    if irrelevant_count > 0:
+        credits += math.ceil(irrelevant_count / 100) * final_cost
     if abstract_stats:
         credits += (1 + len(core(strategy))) * 10
     return {"unique_queries": len(queries), "estimated_credits": credits,
@@ -203,19 +206,26 @@ def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use
         return reasons
 
     missed = {wid: explain(wid) for wid in sorted(ids - hits)}
-    if any(not reasons for reasons in missed.values()):
-        raise Error("A missed work matched every required clause. Repeat against the current index.")
-    if any(explain(wid) for wid in hits):
+    if any(not reasons for reasons in missed.values()) or any(explain(wid) for wid in hits):
+        if use_cache and cache_stats["reused_lines"] > 0:
+            return evaluate(run, api, abstract_stats=abstract_stats, quick=quick,
+                            term_impact=term_impact, use_cache=False)
+        if any(not reasons for reasons in missed.values()):
+            raise Error("A missed work matched every required clause. Repeat against the current index.")
         raise Error("A retrieved work failed a required clause in its own line. Repeat against the current index.")
     if start_hash != run.fingerprint():
         raise Error("Inputs changed during evaluation. Rerun with the current files.")
-    flip_key = digest({"pulled_flip": final["oql"], "include_pulled": not PULLED_VIEWS[view]})
-    if use_cache and flip_key in persisted and "flip_count" in persisted[flip_key]:
-        other = persisted[flip_key]["flip_count"]
+    pulled_key = digest({"pulled_count": final["oql"]})
+    if use_cache and pulled_key in persisted and "pulled_count" in persisted[pulled_key]:
+        matching = persisted[pulled_key]["pulled_count"]
+    elif view == "include" and final["count"] == 0:
+        matching = 0
+        persisted[pulled_key] = {"at": now(), "pulled_count": 0}
     else:
-        other = api.run(final["oql"], include_pulled=not PULLED_VIEWS[view])["count"]
-        persisted[flip_key] = {"at": now(), "flip_count": other}
-    matching = (other - final["count"]) if view == "exclude" else (final["count"] - other)
+        pulled_oqo = dict(final["oqo"], filter_rows=[*final["oqo"].get("filter_rows", []),
+                                                     {"column_id": "is_pulled", "value": True}])
+        matching = api.run(pulled_oqo, include_pulled=True)["count"]
+        persisted[pulled_key] = {"at": now(), "pulled_count": matching}
     out = {"at": now(), "input_hash": start_hash, "final": final, "lines": lines, "misses": missed,
            "sets": summary(records, hits), "strategy": strategy, "corpus": corpus,
            "ablation": "not run (quick evaluation)" if quick else "assessed", "ablation_notes": notes, "quick": quick,
@@ -252,9 +262,11 @@ def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use
                 "disproportionately dropping abstract-less records. Consider `rescue` or a no-abstract fallback branch."
             )
         out["abstract_stats"] = stats
+    irrel_ids = []
     if (run.root / "screening.json").is_file():
         decisions = run.get("screening")
-        irrel_ids = sorted({e["work_id"] for e in decisions.values() if e.get("decision") == "exclude"} - set(records))
+        known_aliases = set(records) | {str(a).upper() for r in records.values() for a in r.get("aliases", [])}
+        irrel_ids = sorted({e["work_id"] for e in decisions.values() if e.get("decision") == "exclude"} - known_aliases)
         if irrel_ids:
             irrel_hits = sorted(api.members(final["oqo"], set(irrel_ids))) if final["count"] else []
             out["irrelevant"] = {
@@ -266,7 +278,8 @@ def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use
     trimmed = dict(sorted(persisted.items(), key=lambda kv: kv[1].get("at", ""))[-MAX_CACHE:])
     write(cache_path, {"updated_at": now(), "entries": trimmed})
     out["independence"] = independence(run, records)
-    out["delivery_estimate"] = delivery_estimate(strategy, records, abstract_stats=abstract_stats)
+    out["delivery_estimate"] = delivery_estimate(strategy, records, abstract_stats=abstract_stats,
+                                                 irrelevant_count=len(irrel_ids))
     out["usage"] = {"credits_reported": api.credits, "usd_reported": round(api.cost_usd, 6),
                     "responses_without_cost_header": api.unpriced}
     return out
@@ -349,7 +362,7 @@ def save_eval(run, data):
 
 
 PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
-NUMBER = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?![\d,])|(?<![\d.,])\d+(?![\d,])")
+NUMBER = re.compile(r"(?<![\w.,])\d{1,3}(?:,\d{3})+(?![\w,])|(?<![\w.,])\d+(?![\w,])")
 
 
 BROADEN_SHARE, BROADEN_MIN = 0.20, 500   # growth that needs evidence: +20% and at least 500 more works

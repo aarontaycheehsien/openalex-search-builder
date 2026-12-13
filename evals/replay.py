@@ -149,6 +149,19 @@ def gold_profile(case, api):
     }
 
 
+def testable_gold(case, strategy, api):
+    """Resolve and filter gold works to in-window, retrievable records matching bench.py score."""
+    items, unresolved = resolve_gold(case, api)
+    if not items:
+        return items, unresolved
+    dated_oqo = api.validate(f"get works (all corpora) where publication_date <= {case['to_date']}")["oqo"]
+    dated = api.members(dated_oqo, set(items), include_pulled=True)
+    view = pulled_view(strategy)
+    unretrievable = (dated & api.pulled(dated)) if view == "exclude" else set()
+    keep = dated - unretrievable
+    return {k: v for k, v in items.items() if k in keep}, unresolved
+
+
 def build_replay_workspace(tmp, case, strategy, api):
     limits = dict(strategy.get("limits") or {})
     limits.setdefault("to_date", case["to_date"])
@@ -157,7 +170,7 @@ def build_replay_workspace(tmp, case, strategy, api):
     ws.init(case["question"], [], "standard")
     ws.put("strategy", strategy)
     records = {}
-    items, unresolved = resolve_gold(case, api)
+    items, unresolved = testable_gold(case, strategy, api)
     for wid, item in sorted(items.items()):
         records[wid] = {"role": "seed", "aliases": [wid], "sources": ["gold-replay"], "work": item}
     ws.put("records", records)
@@ -195,7 +208,7 @@ def replay_keywords(case, strategy, api):
     strategy = dict(strategy, limits=limits)
     corpus = strategy.get("corpus", "core")
     api.include_pulled = PULLED_VIEWS[pulled_view(strategy)]
-    items, unresolved = resolve_gold(case, api)
+    items, unresolved = testable_gold(case, strategy, api)
     gold_ids = set(items)
     blocks, excludes = core(strategy), excluded(strategy)
     tree = parse_combine(strategy["combine"], [b["id"] for b in blocks]) if "combine" in strategy else None
@@ -242,7 +255,7 @@ def replay_rescue(case, report_dir, min_links_list, api):
     corpus = strategy.get("corpus", "core")
     limits = strategy.get("limits", {})
     api.include_pulled = PULLED_VIEWS[pulled_view(strategy)]
-    items, _ = resolve_gold(case, api)
+    items, _ = testable_gold(case, strategy, api)
     gold_ids = set(items)
     base_hits = api.members(final_oqo, gold_ids) if gold_ids else set()
     lists, source = reference_lists(run, api, report_dir, final_oqo)

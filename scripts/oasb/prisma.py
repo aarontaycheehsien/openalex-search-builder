@@ -29,10 +29,9 @@ def limits_text(limits):
 def discovery(run):
     """Development discovery routes recorded in the workspace (neighbors and sample batches)."""
     folder = run.root / "discovery"
-    batches = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(folder.glob("*.json"))] if folder.is_dir() else []
+    batches = [(p.stem, json.loads(p.read_text(encoding="utf-8"))) for p in sorted(folder.glob("*.json"))] if folder.is_dir() else []
     screening = run.get("screening") if (run.root / "screening.json").is_file() else {}
-    included = sum(1 for e in screening.values() if e["decision"] == "include")
-    return batches, screening, included
+    return batches, screening
 
 
 def items(run, fresh, critic, scope_note):
@@ -41,11 +40,12 @@ def items(run, fresh, critic, scope_note):
     pulled = fresh["pulled"]
     at = fresh["at"]
     count = fresh["final"]["count"]
-    batches, screening, included = discovery(run)
+    batches, screening = discovery(run)
     # related_works is text similarity (embeddings), not citation searching: report it under other methods.
-    neighbors = [b for b in batches if b.get("route") == "neighbors" and b.get("direction") != "related"]
-    related = [b for b in batches if b.get("route") == "neighbors" and b.get("direction") == "related"]
-    samples = [b for b in batches if b.get("route") == "sample"]
+    neighbor_pairs = [(stem, b) for stem, b in batches if b.get("route") == "neighbors" and b.get("direction") != "related"]
+    neighbors = [b for _, b in neighbor_pairs]
+    related = [b for _, b in batches if b.get("route") == "neighbors" and b.get("direction") == "related"]
+    samples = [b for _, b in batches if b.get("route") == "sample"]
     directions = Counter(b.get("direction") for b in neighbors)
     linked_on = sorted({b["at"][:10] for b in neighbors if b.get("at")})
     pulled_text = ("retracted, withdrawn and removed works excluded (include_pulled=false, OpenAlex's default view)"
@@ -53,10 +53,14 @@ def items(run, fresh, critic, scope_note):
 
     if neighbors:
         routes = ", ".join(f"{n} {d}" for d, n in sorted(directions.items()))
-        seeds = len({b.get("seed") for b in neighbors})
+        seeds = len({s for b in neighbors for s in (b.get("seeds") or ([b["seed"]] if b.get("seed") else []))})
+        cite_stems = {stem for stem, _ in neighbor_pairs}
+        cite_decisions = [e for k, e in screening.items()
+                          if k.partition("/")[0] in cite_stems or e.get("discovery") in cite_stems]
+        cite_included = sum(1 for e in cite_decisions if e.get("decision") == "include")
         citation = (PARTLY, f"Citation searching was used during strategy development: {len(neighbors)} batch(es) of "
-                    f"OpenAlex citation links ({routes}) from {seeds} development work(s), with {len(screening)} candidate "
-                    f"decision(s) recorded and {included} included. These informed the strategy; they are not a separate "
+                    f"OpenAlex citation links ({routes}) from {seeds} development work(s), with {len(cite_decisions)} candidate "
+                    f"decision(s) recorded and {cite_included} included. These informed the strategy; they are not a separate "
                     "set of records in this report. The links are OpenAlex's matched references, as of "
                     f"{', '.join(linked_on) or 'the batch dates'}: about 82% of references to works in OpenAlex are "
                     "linked, unmatched references are dropped and many records carry no reference list (OpenAlex "

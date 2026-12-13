@@ -66,6 +66,21 @@ class HoldoutTests(unittest.TestCase):
         with self.assertRaises(Error):
             split_holdouts(self.rev, nested.root)
 
+    def test_excludes_related_direction_and_normalizes_query(self):
+        # Text-similarity `neighbors --direction related` must not count as citation discovery.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        dev = Run(Path(tmp.name) / "dev2")
+        rev = Run(Path(tmp.name) / "rev2")
+        for r in (dev, rev):
+            r.init("Q2", ["C2"], "standard")
+        rel_batch = rev.snapshot("discovery", {"route": "neighbors", "direction": "related",
+                                               "rows": [{"id": "W1"}, {"id": "W2"}, {"id": "W3"}]})
+        rev.put("records", {w: {"role": "relevant", "work": {"id": w}} for w in ("W1", "W2", "W3")})
+        rev.put("screening", {w: {"work_id": w, "discovery": rel_batch, "decision": "include"} for w in ("W1", "W2", "W3")})
+        with self.assertRaisesRegex(Error, "At least two new, eligible citation-discovered works"):
+            split_holdouts(rev, dev.root)
+
 
 if __name__ == "__main__":
     unittest.main()
