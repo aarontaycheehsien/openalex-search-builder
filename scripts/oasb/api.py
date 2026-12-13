@@ -13,7 +13,7 @@ from urllib.parse import quote, urlencode, unquote
 from urllib.request import Request, urlopen
 
 ROOT = "https://api.openalex.org"
-FIELDS = "id,ids,display_name,publication_year,abstract_inverted_index,keywords,is_pulled,is_retracted"
+FIELDS = "id,ids,display_name,publication_year,abstract_inverted_index,keywords,is_xpac,is_pulled,is_retracted"
 WORK = re.compile(r"W[1-9][0-9]*", re.I)
 
 

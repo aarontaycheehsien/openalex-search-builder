@@ -18,7 +18,7 @@ from .api import PULLED_VIEWS, Error, check_translation, normalize_query, now, w
 from .export import PAGE_SIZE, USD_PER_CREDIT, delivered, request_cost
 from .records import DEVELOPMENT
 from .store import write
-from .strategy import pulled_view, rescue_expectation, rescue_gate, rescue_oql
+from .strategy import pulled_view, rescue_expectation, rescue_gate, rescue_oql, topic_ids
 
 MAX_SET_WORKS = 450_000
 # `both` embeds the delivered query twice and is the query most likely to time out, so it runs as
@@ -153,10 +153,10 @@ def unlinked_references(api, records):
 
 def estimate(run, api, dest, final_oqo, strategy, direction, method, topics=None, min_links=1, keywords_gate=False):
     """Expected credits for a rescue, without running it. The reference pass is exact when an export exists."""
-    from .strategy import topic_ids
     if topics:
         topic_ids(topics)
-    no_abs_check_credits, _ = request_cost(final_oqo, None)
+    strat_has_abs = (strategy.get("limits") or {}).get("has_abstract")
+    no_abs_check_credits = 0 if strat_has_abs in (True, False) else request_cost(final_oqo, None)[0]
     parts, total = [], no_abs_check_credits
     for part in DIRECTIONS[direction]:
         if part == "cited-by" and method == "references":
@@ -224,13 +224,24 @@ def rescue(run, api, report_id=None, direction="cited-by", topics=None, method="
     if estimate_only:
         return estimate(run, api, dest, final_oqo, strategy, direction, method, topics=topics,
                         min_links=min_links, keywords_gate=keywords_gate)
-    if final_count > MAX_SET_WORKS and method == "walk":
+    uses_walk = any(not (part == "cited-by" and method == "references") for part in DIRECTIONS[direction])
+    if final_count > MAX_SET_WORKS and uses_walk:
         raise Error(f"Delivered query has {final_count:,} works, exceeding OpenAlex's {MAX_SET_WORKS:,}-work set limit.")
+    # Validate topics and outer gate offline before spending credits on the missing-abstract count.
+    if topics:
+        topic_ids(topics)
+    rescue_gate(strategy, topics, keywords_gate=keywords_gate)
 
     # Missing-abstract share of the delivered Boolean query
-    no_abs_oqo = dict(final_oqo, filter_rows=[*final_oqo.get("filter_rows", []),
-                                              {"column_id": "has_abstract", "value": False}])
-    final_no_abs = api.run(no_abs_oqo)["count"]
+    strat_has_abs = (strategy.get("limits") or {}).get("has_abstract")
+    if strat_has_abs is True:
+        final_no_abs = 0
+    elif strat_has_abs is False:
+        final_no_abs = final_count
+    else:
+        no_abs_oqo = dict(final_oqo, filter_rows=[*final_oqo.get("filter_rows", []),
+                                                  {"column_id": "has_abstract", "value": False}])
+        final_no_abs = api.run(no_abs_oqo)["count"]
     final_no_abs_pct = round(100 * final_no_abs / final_count, 1) if final_count else 0.0
 
     records = archive["records"] if isinstance(archive.get("records"), dict) else run.get("records")

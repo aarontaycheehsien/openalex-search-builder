@@ -417,9 +417,15 @@ def dispatch(run, api, a):
         event = {"work_id": wid, "discovery": a.discovery, "decision": a.decision, "reason": a.reason}
         if a.role:
             event["role"] = a.role
+        if existing_key and existing_key != wid:
+            event["canonical_work_id"] = existing_key
         key = a.discovery + "/" + wid
-        if key in decisions and decisions[key] != event:
-            raise Error("This candidate already has a decision in this batch.")
+        if key in decisions:
+            prev = {k: v for k, v in decisions[key].items() if k != "canonical_work_id"}
+            curr = {k: v for k, v in event.items() if k != "canonical_work_id"}
+            if prev != curr:
+                raise Error("This candidate already has a decision in this batch.")
+            return decisions[key]
         if a.decision == "include" and existing_key is None:
             added = add(api, records, wid, target_role, "screened from " + key + ": " + a.reason)
             if not added["work_id"]:

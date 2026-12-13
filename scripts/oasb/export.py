@@ -235,7 +235,7 @@ def estimate(run, api, report_id=None, rescue=False):
             changed = normalize_query(parsed["oqo"]) != normalize_query(q["oqo"])
             per_request, basis = request_cost(q["oqo"], None if changed else parsed.get("check"))
         changed_any |= changed
-        pages = math.ceil(q["count"] / PAGE_SIZE) if ("ids" in q and q["count"] == 0) else max(1, math.ceil(q["count"] / PAGE_SIZE))
+        pages = math.ceil(q["count"] / PAGE_SIZE) if "ids" in q else max(1, math.ceil(q["count"] / PAGE_SIZE))
         if state is None:
             remaining = pages
         elif state["complete"] or i < state.get("query_index", 0) or pages == 0:

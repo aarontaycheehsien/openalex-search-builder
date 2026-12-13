@@ -23,7 +23,7 @@ from oasb.records import wilson
 
 TERMS = {"telemedicine": {"W1", "W2"}, "rural": {"W1", "W3"}, "hospital": {"W2"}}
 CLAUSE = re.compile(r'(not )?(?:full text|[\w-]+) has \(((?:[^()]|\([^()]*\))*)\)')
-LIMIT = re.compile(r'publication_date [<>]=? \S+|(?:language|type) is \([^)]*\)')
+LIMIT = re.compile(r"publication_date [<>]=? \S+|(?:language|type) is \([^)]*\)|it (?:has|doesn't have) an abstract")
 
 
 class Index:
@@ -38,6 +38,9 @@ class Index:
             rows += [{"column_id": "x.search", "value": t, "operator": "has", **({"is_negated": True} if m[1] else {})}
                      for t in m[2].split(" OR ")]
         for m in LIMIT.finditer(q):
+            if m[0].startswith("it "):
+                rows.append({"column_id": "has_abstract", "value": m[0] == "it has an abstract"})
+                continue
             values = re.findall(r"\(([^)]*)\)", m[0])
             rows += [{"column_id": "limit", "value": v} for v in (values[0].split(" or ") if values else [m[0]])]
         oqo = {"get_rows": "works", "filter_rows": rows}
@@ -1817,13 +1820,9 @@ class ClientTests(unittest.TestCase):
             self.assertIn("00:00 UTC", live_429["budget"]["advice"])
             self.assertNotIn("secret-live-key", buf.getvalue())
 
-    def test_carbon_fixes_regressions(self):
-        import replay
-        import sqlite3
-        from oasb.records import abstract
-        from oasb.strategy import rescue_gate
+    def test_wildcard_proximity_combine_and_rescue_has_abstract(self):
+        from oasb.strategy import rescue_expectation, rescue_gate, rescue_oql
 
-        # 1. Offline wildcard & proximity guards + mixed-case parse_combine + rescue has_abstract stripping
         for bad in ("e-m*", '"e-m*"', 'stemmed "wom?n care"', "ab?*",
                     {"near": ["not", "rural"], "within": 3},
                     {"near": ["and", "clinic"], "within": 2},
@@ -1845,33 +1844,78 @@ class ClientTests(unittest.TestCase):
         self.assertNotIn("it has an abstract", gq)
         self.assertEqual(gq.count("it doesn't have an abstract"), 1)
         self.assertEqual(gl, 1 + (1 + 1 + 2) + 1)
-        with self.assertRaisesRegex(Error, "has_abstract: true"):
-            rescue_gate({"blocks": [{"id": "a", "role": "search", "terms": ["telemedicine"], "rationale": "r"}],
-                         "limits": {"has_abstract": True}})
 
-        # 2. Malformed abstract_inverted_index positions & lowercase API.members IDs
+        # Strategies with limits.has_abstract: true can still run post-delivery no-abstract rescue:
+        # inner delivered set retains `it has an abstract`, outer gate drops it so it does not contradict.
+        s_has_abs = {
+            "blocks": [{"id": "a", "role": "search", "terms": ["telemedicine"], "rationale": "r"}],
+            "limits": {"has_abstract": True, "to_date": "2020-12-31"},
+        }
+        gq_true, gl_true, _ = rescue_gate(s_has_abs)
+        self.assertNotIn("it has an abstract", gq_true)
+        self.assertEqual(gq_true.count("it doesn't have an abstract"), 1)
+        self.assertEqual(gl_true, 1 + 1 + 1)
+        rq_true = rescue_oql(s_has_abs, direction="cited-by")
+        self.assertIn("it doesn't have an abstract", rq_true)
+        self.assertIn("it has an abstract", rq_true)
+        rc_true, _ = rescue_expectation(s_has_abs, direction="cited-by")
+        self.assertEqual(rc_true, 1 + 1 + 3 + 1)
+
+    def test_malformed_abstract_and_lowercase_members(self):
+        from oasb.records import abstract
+
         self.assertEqual(abstract({"abstract_inverted_index": {"hello": [0], "bad": None, "world": [1, None]}}), "hello world")
         api = API()
         with patch.object(api, "run", return_value={"count": 1, "rows": [{"id": "https://openalex.org/W1"}]}):
             self.assertEqual(api.members({"get_rows": "works"}, ["w1"]), {"W1"})
 
-        # 3. bench.py score uses corpus='all' on date check; replay.py excludes pulled gold under pulled='exclude'
+    def test_bench_expansion_corpus_and_replay_pulled_gold(self):
+        import replay
+
         seen_corpora = []
         case = bench.load_case("Bos_2018")
+        id_rows = [row for row in case["gold"] if row["ids"]]
+        gold_ids = [f"W{i}" for i in range(1, len(id_rows) + 1)]
+        idx_map = {identifier(row["ids"][0]): wid for row, wid in zip(id_rows, gold_ids)}
+        xpac_wid = gold_ids[0]
+        bound = {"column_id": "to_publication_date", "value": case["to_date"]}
+        final = {"get_rows": "works", "filter_rows": [bound], "tag": "final"}
+
         class CorpusSpyBench:
             include_pulled, cost_usd, unpriced = False, 0.0, 0
-            def validate(self, q): return {"oqo": {"get_rows": "works", "corpus": "all", "filter_rows": [{"column_id": "to_publication_date", "value": case["to_date"]}]}}
-            def run(self, obj, *a, **k): return {"count": 10, "oql": "q"}
-            def resolve(self, raw): return identifier(raw), {"id": "https://openalex.org/W1"}
+            def validate(self, q): return {"oqo": final}
+            def run(self, obj, *a, **k): return {"count": 10, "oql": "FINAL"}
+            def resolve(self, raw):
+                wid = idx_map.get(identifier(raw), gold_ids[-1])
+                return identifier(raw), {"id": f"https://openalex.org/{wid}", "is_xpac": wid == xpac_wid,
+                                         "display_name": f"Title {wid}", "publication_year": 2015}
             def pulled(self, ids): return set()
             def members(self, obj, ids, include_pulled=None):
                 seen_corpora.append(obj.get("corpus"))
+                if obj.get("tag") == "final":
+                    return set(ids) - {xpac_wid}
                 return set(ids)
+
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp) / "bos"
             bench.prepare(case, "seedless", folder)
-            bench.score(case, folder, CorpusSpyBench())
+            rep = folder / "run/reports/R1"
+            rep.mkdir(parents=True)
+            write(rep / "validation.json", {
+                "evaluation": {
+                    "final": {"oql": "FINAL", "oqo": final},
+                    "lines": {"block/a": {"oqo": final}},
+                    "strategy": {"corpus": "core", "blocks": [{"id": "a", "role": "search", "terms": ["x"]}], "limits": {}},
+                },
+                "records": {},
+            })
+            (rep / "final-query.oql").write_text("FINAL\n", encoding="utf-8")
+            scored = bench.score(case, folder, CorpusSpyBench(), rep, explain=True)
         self.assertEqual(seen_corpora[0], "all")
+        self.assertEqual(scored["expansion_corpus_gold"], 1)
+        self.assertEqual(scored["expansion_corpus_gold_tested"], 1)
+        self.assertEqual(scored["explain"]["causes"].get("expansion corpus (outside core)"), 1)
+        self.assertTrue(scored["explain"]["works"][0]["expansion_corpus"])
 
         rcase = {"id": "Synth_Pulled", "suite": "openalex-native", "question": "Q?", "to_date": "2020-12-31",
                  "gold": [{"row": 1, "ids": ["W1"]}, {"row": 2, "ids": ["W2"]}]}
@@ -1881,12 +1925,13 @@ class ClientTests(unittest.TestCase):
         kept, _ = replay.testable_gold(rcase, strat, fapi)
         self.assertEqual(set(kept), {"W1"})
 
-        # 4. Full workspace regressions: stale cache auto-heal, NUMBER hex/Topic IDs, multi-seed seed_links & PRISMA-S,
-        #    sample --removed across date narrowing, rescue --estimate --topic, export partial cleanup & RIS sanitization,
-        #    screen URL + holdout guard, neighbors --size, and sqlite3.Error handling in cli.main()
+    def test_stale_cache_auto_heals_pulled_count_and_delivery_estimate(self):
+        from oasb.evaluate import delivery_estimate
+
         with tempfile.TemporaryDirectory() as temp:
             ws = Run(Path(temp) / "ws")
             fidx = Index()
+            fidx.pulled_ids = {"W10"}
             def call(*args):
                 return cli.dispatch(ws, fidx, cli.parser().parse_args(["-w", str(ws.root), *args]))
 
@@ -1895,57 +1940,166 @@ class ClientTests(unittest.TestCase):
             s["limits"] = {"from_date": "2010-01-01", "to_date": "2020-12-31"}
             ws.put("strategy", s)
             call("scope", "--confirm", "--note", "ok")
+            for k, role in [("W1", "seed"), ("W2", "relevant")]:
+                call("resolve", k, "--role", role, "--source", "test")
+
+            ev1 = call("eval")
+            self.assertGreaterEqual(ev1["pulled"]["final_pulled_works"], 0)
+            self.assertIn("W1", ev1["sets"]["seed"]["hits"])
+
+            # Corrupt cached hits for delivery block so it disagrees with live final hits; eval must auto-heal.
+            cache_data = json.loads((ws.root / "query-cache.json").read_text())
+            for entry in cache_data["entries"].values():
+                if "telemedicine" in entry.get("oql", ""):
+                    entry["hits"] = []
+            write(ws.root / "query-cache.json", cache_data)
+            s["blocks"][1]["terms"] = ["rural"]
+            ws.put("strategy", s)
+            ev2 = call("eval")
+            self.assertFalse(ev2["cache"]["enabled"])
+            self.assertTrue(ev2["cache"]["healed_stale_cache"])
+            self.assertIn("W1", ev2["sets"]["seed"]["hits"])
+            self.assertIn("W1", ev2["lines"]["block/delivery"]["development_hits"])
+
+            # Pulled count cache expires across UTC days.
+            pulled_calls = []
+            real_run = fidx.run
+            def spy_pulled(q, size=1, fields="id", include_pulled=None):
+                if isinstance(q, dict) and any(f.get("column_id") == "is_pulled" for f in q.get("filter_rows", [])):
+                    pulled_calls.append(q)
+                return real_run(q, size, fields, include_pulled)
+            with patch.object(fidx, "run", side_effect=spy_pulled), \
+                    patch("oasb.evaluate.now", return_value="2099-01-01T00:00:00+00:00"):
+                call("eval")
+            self.assertEqual(len(pulled_calls), 1)
+            with patch.object(fidx, "run", side_effect=spy_pulled), \
+                    patch("oasb.evaluate.now", return_value="2099-01-02T00:00:00+00:00"):
+                call("eval")
+            self.assertEqual(len(pulled_calls), 2)
+
+            # delivery_estimate accounts for exclude-screened irrelevant member-check batches.
+            base_est = delivery_estimate(s, ws.get("records"), irrelevant_count=0)
+            irrel_est = delivery_estimate(s, ws.get("records"), irrelevant_count=150)
+            self.assertEqual(irrel_est["estimated_credits"] - base_est["estimated_credits"], 20)
+
+    def test_sample_removed_date_bounds_and_cutoff_safety(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws = Run(Path(temp) / "ws")
+            fidx = Index()
+            def call(*args):
+                return cli.dispatch(ws, fidx, cli.parser().parse_args(["-w", str(ws.root), *args]))
+
+            call("init", "--question", "Rural care?")
+            s = json.loads((ROOT / "examples/telehealth.json").read_text())
+            s["limits"] = {"from_date": "2010-01-01"}
+            ws.put("strategy", s)
+            call("scope", "--confirm", "--note", "v1")
+            call("eval")
+
+            # Tighten from_date AND add a to_date cutoff.
+            s["limits"] = {"from_date": "2018-01-01", "to_date": "2020-12-31"}
+            ws.put("strategy", s)
+            call("scope", "--confirm", "--note", "v2")
+            call("eval")
+
+            def capture_removed(*extra):
+                sent = []
+                real_run = fidx.run
+                def spy(q, size=1, fields="id", include_pulled=None):
+                    sent.append(q)
+                    return real_run(q, size, fields, include_pulled)
+                with patch.object(fidx, "run", side_effect=spy):
+                    call("sample", "--removed", "--size", "5", *extra)
+                return sent[0]
+
+            # Default sample --removed keeps previous from_date (does not inject 2018-01-01)
+            # while capping at current to_date (2020-12-31) to avoid post-cutoff leakage.
+            q_default = capture_removed()
+            self.assertNotIn("2018-01-01", json.dumps(q_default))
+            self.assertIn({"column_id": "to_publication_date", "value": "2020-12-31"}, q_default["filter_rows"])
+
+            # --any-date allows inspecting post-cutoff removed records explicitly.
+            q_any = capture_removed("--any-date")
+            self.assertNotIn("2020-12-31", json.dumps(q_any))
+
+    def test_multi_seed_neighbors_screen_redirects_and_prisma_s(self):
+        with tempfile.TemporaryDirectory() as temp:
+            ws = Run(Path(temp) / "ws")
+            fidx = Index()
+            def call(*args):
+                return cli.dispatch(ws, fidx, cli.parser().parse_args(["-w", str(ws.root), *args]))
+
+            call("init", "--question", "Rural care?")
+            s = json.loads((ROOT / "examples/telehealth.json").read_text())
+            ws.put("strategy", s)
+            call("scope", "--confirm", "--note", "ok")
             for k, role in [("W1", "seed"), ("W2", "relevant"), ("W3", "validation")]:
                 call("resolve", k, "--role", role, "--source", "test")
 
-            # Stale cache entry claiming W1 missed block/delivery auto-heals by retrying uncached
-            ev1 = call("eval")
-            cache_data = json.loads((ws.root / "query-cache.json").read_text())
-            for entry in cache_data["entries"].values():
-                if "delivery" in entry.get("oql", "") or "telemedicine" in entry.get("oql", ""):
-                    entry["hits"] = []
-            write(ws.root / "query-cache.json", cache_data)
-            s["blocks"][1]["terms"] = ["rural"]   # edit setting so final runs live while delivery would hit stale cache
-            ws.put("strategy", s)
-            ev2 = call("eval")
-            self.assertEqual(ev2["cache"]["enabled"], False)   # auto-retried uncached cleanly
-
-            # sample --removed when narrowing from_date does NOT overwrite previous query's date bound
-            s["limits"]["from_date"] = "2018-01-01"
-            ws.put("strategy", s)
-            call("scope", "--confirm", "--note", "tighten date")
-            call("eval")
-            sent_sample = []
-            real_run = fidx.run
-            def spy_sample(q, size=1, fields="id", include_pulled=None):
-                sent_sample.append(q)
-                return real_run(q, size, fields, include_pulled)
-            with patch.object(fidx, "run", side_effect=spy_sample):
-                call("sample", "--removed", "--size", "5")
-            self.assertNotIn("2018-01-01", json.dumps(sent_sample[0]))
-
-            # Multi-seed neighbors preserves per-seed link counts & PRISMA-S counts both seeds + only citation decisions
             with self.assertRaisesRegex(Error, "--size must be at least 1"):
                 call("neighbors", "W1", "--direction", "related", "--all", "--size", "0")
+
             fidx.page = lambda oqo, cursor="*", size=100, select=None: {
                 "count": 1, "rows": [{"id": "https://openalex.org/W4", "display_name": "Cite4"}],
                 "next_cursor": None, "oqo": oqo, "oql": "neighbors"}
             ms = call("neighbors", "W1", "W2", "--direction", "references", "--size", "3")
             self.assertEqual(set(ms["seed_links"]), {"W1", "W2"})
             self.assertIn("referenced_works_count", ms["seed_links"]["W1"])
-            # Screen via full OpenAlex URL, and also screen a random sample so PRISMA-S separates citation vs sample decisions
-            call("screen", ms["discovery"], "https://openalex.org/w4", "exclude", "--reason", "off-topic")
+
+            # Screening a redirected/merged Work ID (W4 -> W5) via full OpenAlex URL is idempotent.
+            real_resolve = fidx.resolve
+            def resolve_redirect(raw):
+                alias, item = real_resolve(raw)
+                if alias == "W4":
+                    return alias, dict(item or {"id": "https://openalex.org/W4"}, id="https://openalex.org/W5")
+                return alias, item
+            with patch.object(fidx, "resolve", side_effect=resolve_redirect):
+                first = call("screen", ms["discovery"], "https://openalex.org/w4", "include", "--reason", "merged work")
+                second = call("screen", ms["discovery"], "https://openalex.org/w4", "include", "--reason", "merged work")
+            self.assertEqual(first["canonical_work_id"], "W5")
+            self.assertEqual(second, first)
+
+            # Screening a random sample batch must not inflate PRISMA-S Item 5 citation counts,
+            # and omitting --role cannot relabel a protected holdout.
             samp = call("sample", "--from-strategy", "--size", "3")
             call("screen", samp["discovery"], "W2", "include", "--reason", "dev work")
-            # Force protected W3 into a batch to ensure omitting --role cannot relabel a holdout
             bdata = ws.get("discovery/" + samp["discovery"])
             bdata["rows"].append({"id": "W3", "title": "Holdout"})
             ws.put("discovery/" + samp["discovery"], bdata)
             with self.assertRaisesRegex(Error, "different role"):
                 call("screen", samp["discovery"], "W3", "include", "--reason", "leak attempt")
 
-            # NUMBER regex in review() ignores numbers embedded in Topic IDs (T10102) and hex {evaluation_id}
-            uid, cur = ws.latest("evaluations")
+            call("eval")
+            cfile = ws.root / "critique.json"
+            cbody = dict.fromkeys(("scope", "vocabulary", "boolean_and_fields", "limits", "retrieval", "limitations"),
+                                  "Reviewed {final_count} works.") | {"decision": "ready"}
+            write(cfile, cbody)
+            call("review", str(cfile))
+            rep = Path(call("report")["report"])
+            p_items = {i["topic"]: i for i in json.loads((rep / "prisma-s.json").read_text())["items"]}
+            self.assertIn("from 2 development work(s), with 1 candidate decision(s) recorded and 1 included",
+                          p_items["Citation searching"]["text"])
+
+    def test_review_number_boundary_rescue_export_and_sqlite_error(self):
+        import hashlib
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as temp:
+            ws = Run(Path(temp) / "ws")
+            fidx = Index()
+            def call(*args):
+                return cli.dispatch(ws, fidx, cli.parser().parse_args(["-w", str(ws.root), *args]))
+
+            call("init", "--question", "Rural care?")
+            s = json.loads((ROOT / "examples/telehealth.json").read_text())
+            s["limits"] = {"has_abstract": True, "to_date": "2020-12-31"}
+            ws.put("strategy", s)
+            call("scope", "--confirm", "--note", "ok")
+            call("resolve", "W1", "--role", "seed", "--source", "test")
+            call("eval")
+
+            # NUMBER regex in review() ignores digits embedded in Topic/Work IDs and hex {evaluation_id}.
+            _, cur = ws.latest("evaluations")
             write(ws.root / "evaluations" / ("f" * 32 + ".json"),
                   dict(cur, at="2000-01-01T00:00:00+00:00", final=dict(cur["final"], count=10102)))
             cfile = ws.root / "critique.json"
@@ -1954,24 +2108,26 @@ class ClientTests(unittest.TestCase):
             write(cfile, cbody)
             call("review", str(cfile))
             rep = Path(call("report")["report"])
-            p_items = {i["topic"]: i for i in json.loads((rep / "prisma-s.json").read_text())["items"]}
-            self.assertIn("from 2 development work(s), with 1 candidate decision(s) recorded and 0 included",
-                          p_items["Citation searching"]["text"])
 
-            # rescue --estimate validates --topic and passes it to rescue_oql
-            with self.assertRaisesRegex(Error, "Topic ID"):
-                call("rescue", "--estimate", "--topic", "BAD_ID")
+            # rescue validates --topic offline BEFORE spending credits (both --estimate and live rescue).
+            with patch.object(fidx, "run", side_effect=AssertionError("should fail before running queries")):
+                with self.assertRaisesRegex(Error, "Topic ID"):
+                    call("rescue", "--estimate", "--topic", "BAD_ID")
+                with self.assertRaisesRegex(Error, "Topic ID"):
+                    call("rescue", "--topic", "BAD_ID")
+
+            # rescue --estimate passes --topic to rescue_oql and skips redundant no-abstract check when limits.has_abstract: true.
             seen_oql = []
-            real_val = fidx.validate
             def spy_val(q):
                 seen_oql.append(q)
                 return {"oqo": rescue_oqo(), "oql": q, "validation": {"valid": True, "warnings": []}}
             with patch.object(fidx, "validate", side_effect=spy_val):
                 est_walk = call("rescue", "--estimate", "--direction", "citing", "--method", "walk", "--topic", "T10102")
             self.assertTrue(any("topic is T10102" in q for q in seen_oql))
+            self.assertEqual(est_walk["final_no_abstract_check_credits"], 0)
             self.assertGreater(est_walk["estimated_credits"], 0)
 
-            # export cleans up results.partial.* on completion and sanitizes authors/ISSNs/keywords in RIS
+            # export cleans up results.partial.* on completion and preserves semicolons / skips blanks in RIS.
             pages = [
                 {"count": 2, "next_cursor": "c2", "oqo": cur["final"]["oqo"], "rows": [{
                     "id": "https://openalex.org/W10", "display_name": "P1",
@@ -1996,18 +2152,17 @@ class ClientTests(unittest.TestCase):
             self.assertIn("KW  - A; B\n", ris_text)
             self.assertIn("SN  - 1234-5678\n", ris_text)
 
-            # Empty rescue ID list reports 0 pages in export --rescue --estimate
+            # Empty rescue ID list reports 0 pages in export --rescue --estimate.
             rdir = rep / "rescue"
             rdir.mkdir(exist_ok=True)
             write(rdir / "rescue-ids-cited-by.json", [])
-            import hashlib
             empty_sha = hashlib.sha256((rdir / "rescue-ids-cited-by.json").read_bytes()).hexdigest()
             write(rdir / "rescue-manifest.json", {"corpus": "core", "queries": [{
                 "direction": "cited-by", "method": "references", "count": 0, "gate_oql": "get works",
                 "ids_file": "rescue-ids-cited-by.json", "ids_sha256": empty_sha}]})
             self.assertEqual(call("export", "--rescue", "--estimate")["pages"], 0)
 
-            # sqlite3.Error is caught cleanly by cli.main()
+            # sqlite3.Error is caught cleanly by cli.main().
             err_buf = io.StringIO()
             with patch.object(cli, "dispatch", side_effect=sqlite3.OperationalError("database is locked")), \
                     patch.object(sys, "stderr", err_buf):

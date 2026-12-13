@@ -103,7 +103,7 @@ def compute_term_impact(run, start_hash, strategy, final, dev_hits, measure):
     return {k: out[k] for k in ("final_count", "terms", "suspect_count", "reading")}
 
 
-def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use_cache=True):
+def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use_cache=True, _healed_cache=False):
     run.approved()
     strategy, records = run.get("strategy"), run.get("records")
     start_hash = run.fingerprint()
@@ -209,13 +209,14 @@ def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use
     if any(not reasons for reasons in missed.values()) or any(explain(wid) for wid in hits):
         if use_cache and cache_stats["reused_lines"] > 0:
             return evaluate(run, api, abstract_stats=abstract_stats, quick=quick,
-                            term_impact=term_impact, use_cache=False)
+                            term_impact=term_impact, use_cache=False, _healed_cache=True)
         if any(not reasons for reasons in missed.values()):
             raise Error("A missed work matched every required clause. Repeat against the current index.")
         raise Error("A retrieved work failed a required clause in its own line. Repeat against the current index.")
     if start_hash != run.fingerprint():
         raise Error("Inputs changed during evaluation. Rerun with the current files.")
-    pulled_key = digest({"pulled_count": final["oql"]})
+    # Pulled status refreshes nightly, so expire cached pulled counts each UTC day.
+    pulled_key = digest({"pulled_count": final["oql"], "date": now()[:10]})
     if use_cache and pulled_key in persisted and "pulled_count" in persisted[pulled_key]:
         matching = persisted[pulled_key]["pulled_count"]
     elif view == "include" and final["count"] == 0:
@@ -226,12 +227,15 @@ def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use
                                                      {"column_id": "is_pulled", "value": True}])
         matching = api.run(pulled_oqo, include_pulled=True)["count"]
         persisted[pulled_key] = {"at": now(), "pulled_count": matching}
+    cache_out = dict(cache_stats, enabled=use_cache)
+    if _healed_cache:
+        cache_out["healed_stale_cache"] = True
     out = {"at": now(), "input_hash": start_hash, "final": final, "lines": lines, "misses": missed,
            "sets": summary(records, hits), "strategy": strategy, "corpus": corpus,
            "ablation": "not run (quick evaluation)" if quick else "assessed", "ablation_notes": notes, "quick": quick,
            "pulled": {"view": view, "include_pulled": PULLED_VIEWS[view], "final_pulled_works": matching,
                       "known_pulled": sorted(pulled_known)},
-           "cache": dict(cache_stats, enabled=use_cache)}
+           "cache": cache_out}
     if term_impact:
         dev_ids = {k for k, v in records.items() if v["role"] in DEVELOPMENT and v["work"]}
         out["term_impact"] = compute_term_impact(run, start_hash, strategy, final, hits & dev_ids, measure)

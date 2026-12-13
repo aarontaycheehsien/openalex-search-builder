@@ -114,21 +114,29 @@ def explain_misses(archive, api, misses, items):
     if not misses:
         return {"misses": 0, "works": []}
     strategy, lines = archive["evaluation"]["strategy"], archive["evaluation"]["lines"]
+    corpus = strategy.get("corpus", "core")
     blocks = [b["id"] for b in strategy["blocks"] if b["role"] == "search"]
     tree = parse_combine(strategy["combine"], blocks) if "combine" in strategy else None
     hits = {name: api.members(line["oqo"], misses) for name, line in lines.items()
             if name.startswith(("block/", "exclude/", "limit/"))}
     works, causes = [], Counter()
     for wid in misses:
+        item = items.get(wid) or {}
+        in_expansion = bool(item.get("is_xpac"))
+        has_abstract = bool(item.get("abstract_inverted_index"))
+        if in_expansion and corpus == "core":
+            works.append({"work": wid, "title": item.get("display_name"), "year": item.get("publication_year"),
+                          "has_abstract": has_abstract, "expansion_corpus": True,
+                          "failed_blocks": [], "excluded_by": [], "outside_limits": []})
+            causes["expansion corpus (outside core)"] += 1
+            continue
         values = {b: wid in hits["block/" + b] for b in blocks}
         failed = failing(tree, values) if tree else [b for b, ok in values.items() if not ok]
         excluded = [n[8:] for n, h in hits.items() if n.startswith("exclude/") and wid in h]
         outside = [n[6:] for n, h in hits.items() if n.startswith("limit/") and wid not in h]
-        item = items.get(wid) or {}
-        has_abstract = bool(item.get("abstract_inverted_index"))
         works.append({"work": wid, "title": item.get("display_name"), "year": item.get("publication_year"),
-                      "has_abstract": has_abstract, "failed_blocks": failed, "excluded_by": excluded,
-                      "outside_limits": outside})
+                      "has_abstract": has_abstract, "expansion_corpus": in_expansion,
+                      "failed_blocks": failed, "excluded_by": excluded, "outside_limits": outside})
         causes.update(f"block {b}" for b in failed)
         causes.update(f"exclusion {e}" for e in excluded)
         causes.update(f"limit {l}" for l in outside)
@@ -191,6 +199,7 @@ def score(case, folder, api, report_dir=None, reference=False, with_rescue=False
     dated = api.members({"get_rows": "works", "corpus": "all", "filter_rows": [
         {"column_id": "to_publication_date", "value": case["to_date"]}]}, known, include_pulled=True)
     excluded = sorted(known - dated)
+    expansion_gold = {w for w in dated if (items.get(w) or {}).get("is_xpac")}
     # Under the default view a pulled gold work cannot be retrieved: report it, don't score it.
     pulled_gold = api.pulled(dated)
     unretrievable = (dated - seed_works) & pulled_gold if view == "exclude" else set()
@@ -232,7 +241,9 @@ def score(case, folder, api, report_dir=None, reference=False, with_rescue=False
             "mode": "delivered" if report_dir else ("reference" if reference else "baseline"),
             "at": now(), "oql": result["oql"], "cutoff": case["to_date"], "gold_rows": len(case["gold"]),
             "distinct_resolved": len(known), "unresolved_source_rows": unresolved,
-            "outside_date_bound": len(excluded), "resolved_seed_works_excluded": len(dated & seed_works),
+            "outside_date_bound": len(excluded), "expansion_corpus_gold": len(expansion_gold),
+            "expansion_corpus_gold_tested": len(test & expansion_gold),
+            "resolved_seed_works_excluded": len(dated & seed_works),
             "pulled_view": view, "pulled_gold": len(pulled_gold),
             "pulled_gold_excluded_from_test": len(unretrievable),
             "relative_recall_counting_pulled_as_missed": len(hits)/len(test | unretrievable) if test | unretrievable else None,

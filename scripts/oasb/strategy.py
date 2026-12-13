@@ -458,9 +458,9 @@ def lint(strategy):
 
 
 def rescue_limits(limits):
+    """Eligibility limits for the outer no-abstract rescue gate: drop has_abstract since the outer query
+    explicitly selects abstract-less works while the inner delivered set keeps its original limits."""
     limits = dict(limits or {})
-    if limits.get("has_abstract") is True:
-        raise Error("Cannot run no-abstract rescue when strategy limits require has_abstract: true.")
     limits.pop("has_abstract", None)
     return limits
 

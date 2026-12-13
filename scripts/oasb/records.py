@@ -223,7 +223,30 @@ def sample_added(run, api, args, protected):
                     "Screen them: keep the broadening only if some are eligible."}
 
 
-def sample_removed(run, api, args, protected):
+def cap_to_date(obj, window):
+    """Cap an evaluation's query object at the current strategy's to_date (if any) without overriding from_date.
+
+    Prevents blind-benchmark post-cutoff leakage (e.g. surfacing the source review) when an earlier evaluation
+    omitted or loosened to_date, while still letting sample --removed inspect records dropped by tightening from_date.
+    Pass --any-date (empty window) to inspect post-cutoff records explicitly."""
+    curr_to = next((r["value"] for r in window if r.get("column_id") == "to_publication_date"), None)
+    if not curr_to:
+        return obj
+    rows = list(obj.get("filter_rows", []))
+    updated, found = [], False
+    for row in rows:
+        if isinstance(row, dict) and row.get("column_id") == "to_publication_date":
+            found = True
+            prev_to = row.get("value")
+            updated.append({"column_id": "to_publication_date", "value": min(prev_to, curr_to) if prev_to else curr_to})
+        else:
+            updated.append(row)
+    if not found:
+        updated.append({"column_id": "to_publication_date", "value": curr_to})
+    return dict(obj, filter_rows=updated)
+
+
+def sample_removed(run, api, args, protected, window=()):
     """A random sample of the records the latest evaluated revision dropped: drawn from the previous search,
     keeping those the current evaluation's search no longer retrieves. Screen it to check whether narrowing lost
     eligible works."""
@@ -231,9 +254,9 @@ def sample_removed(run, api, args, protected):
     prev_pulled = (previous.get("pulled") or {}).get("include_pulled", api.include_pulled)
     curr_pulled = (current.get("pulled") or {}).get("include_pulled", api.include_pulled)
     draw = min(100, args.size * 5)
-    # Keep previous["final"]["oqo"]'s own date limits rather than intersecting with the current window,
-    # so records dropped by tightening from_date/to_date are sampled too.
-    obj = dict(previous["final"]["oqo"])
+    # Keep previous["final"]["oqo"]'s own from_date so tightening from_date can be inspected,
+    # while capping to_date at the current cutoff (unless --any-date) to prevent post-cutoff leakage.
+    obj = cap_to_date(dict(previous["final"]["oqo"]), window)
     obj.update(sample=draw, seed=str(args.seed))
     result = api.run(obj, draw, DISCOVERY_FIELDS, include_pulled=prev_pulled)
     drawn = [w for w in result["rows"] if work_id(w) not in protected]
@@ -400,7 +423,7 @@ def discover(run, api, args):
     if getattr(args, "added", False):
         return sample_added(run, api, args, protected)
     if getattr(args, "removed", False):
-        return sample_removed(run, api, args, protected)
+        return sample_removed(run, api, args, protected, window)
     if getattr(args, "from_strategy", False):
         check(strategy)
         query, expected = final_query(strategy)
