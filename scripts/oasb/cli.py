@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .api import API, Error, api_key_status, check_translation, load_dotenv, now
 from .capture import capture_recapture
-from .evaluate import evaluate, precision, report, review, revision_cost, save_eval, term_counts
+from .evaluate import evaluate, report, review, revision_cost, save_eval, term_counts
 from .export import estimate, export
 from .holdouts import split_holdouts, score_holdouts
 from .records import DEVELOPMENT, ROLES, add, discover, exposed_holdouts, mining
@@ -81,6 +81,8 @@ def parser():
     c = cmds.add_parser("screen")
     c.add_argument("discovery")
     c.add_argument("work_id")
+    c.add_argument("--adjudicate", action="store_true",
+                   help="Supersede conflicting judgments on this work under the current criteria.")
     c.add_argument("decision", choices=["include", "exclude", "unclear"])
     c.add_argument("--reason", required=True)
     c.add_argument("--role", choices=["relevant", "validation"],
@@ -244,13 +246,10 @@ def workspace_status(run):
     info["evaluations"] = len(list(eval_dir.glob("*.json"))) if eval_dir.is_dir() else 0
     rep_dir = run.root / "reports"
     info["reports"] = len([d for d in rep_dir.iterdir() if d.is_dir()]) if rep_dir.is_dir() else 0
-    req_log = run.root / "requests.jsonl"
-    if req_log.is_file():
-        try:
-            info["logged_usd"] = round(sum(float(json.loads(s).get("cost_usd") or 0)
-                                           for s in req_log.read_text(encoding="utf-8").splitlines() if s), 6)
-        except (OSError, json.JSONDecodeError, ValueError):
-            pass
+    if (cost := run.logged_usd()) is not None:
+        info["logged_usd"] = cost
+    if notice := run.eligibility_notice():
+        info["eligibility_notice"] = notice
     return info
 
 
@@ -302,13 +301,13 @@ def dispatch(run, api, a):
         query, expected = final_query(strategy)
         result = api.validate(query)
         check_translation(result["oqo"], strategy.get("corpus", "core"), expected,
-                          expected_tokens(core(strategy), strategy.get("limits", {}), excluded(strategy)))
+                          expected_tokens(core(strategy), strategy.get("limits", {}), excluded(strategy), strategy.get("combine")))
         return dict(result, submitted=query, leaves_checked=expected, strategy_warnings=lint(strategy)["warnings"])
     if a.action == "eval":
         data = evaluate(run, api, abstract_stats=getattr(a, "abstract_stats", False), quick=getattr(a, "quick", False),
                         term_impact=getattr(a, "term_impact", False), use_cache=not getattr(a, "no_cache", False))
         uid = save_eval(run, data)
-        records = run.get("records")
+        records = run.current_records()
         dev = {k for k, v in records.items() if v["role"] in DEVELOPMENT}
         out = {"evaluation": uid, "oql": data["final"]["oql"], "count": data["final"]["count"],
                "corpus": data["corpus"], "ablation": data["ablation"], "ablation_notes": data["ablation_notes"],
@@ -324,8 +323,10 @@ def dispatch(run, api, a):
                "independence": data["independence"],
                "strategy_warnings": lint(run.get("strategy"))["warnings"]}
         out["revision"] = revision_cost(data, dev)
-        out["precision"] = precision(run, data["final"]["oqo"], data["final"]["count"])
-        cr = capture_recapture(run)   # compact when not estimable, to keep eval output short
+        out["precision"] = data["precision"]
+        if data.get("eligibility_notice"):
+            out["eligibility_notice"] = data["eligibility_notice"]
+        cr = capture_recapture(run, public=True)   # compact when not estimable, to keep eval output short
         out["capture_recapture"] = cr if cr["estimate"] is not None else {"diagnostic": cr["message"]}
         out["pulled"] = {"view": data["pulled"]["view"], "final_pulled_works": data["pulled"]["final_pulled_works"],
                          "development_pulled": sorted(dev.intersection(data["pulled"]["known_pulled"]))}
@@ -358,7 +359,12 @@ def dispatch(run, api, a):
                       keywords_gate=getattr(a, "keywords_gate", False))
     records = run.get("records")
     if a.action == "resolve":
-        result = [add(api, records, i, a.role, a.source) for i in a.identifiers]
+        scope = run.eligibility_hash()
+        result = [add(api, records, i, a.role, a.source, eligibility_hash=scope) for i in a.identifiers]
+        registered = {r["work_id"] for r in result}
+        if any(e["work_id"] in registered and e["decision"] != "include"
+               for e in run.current_screening().values()):
+            raise Error("A registration conflicts with current screening. Use screen --adjudicate first.")
         run.put("records", records)
         return {"records": result}
     if a.action == "develop":
@@ -370,7 +376,7 @@ def dispatch(run, api, a):
         run.put("records", records)
         return {"role": "relevant", "key": a.key}
     if a.action == "terms":
-        return mining(records)
+        return mining(run.current_records())
     if a.action == "term-counts":
         return term_counts(run, api, a.block)
     if a.action == "vocab":
@@ -403,23 +409,49 @@ def dispatch(run, api, a):
         wid = a.work_id.upper()
         if wid not in {r["id"] for r in data["rows"]}:
             raise Error("This candidate is absent from the discovery batch.")
-        decisions = run.get("screening") if (run.root / "screening.json").exists() else {}
+        decisions = run.screening_history()
+        if not a.reason.strip():
+            raise Error("Give a reason for the screening decision.")
         if a.role and a.decision != "include":
             raise Error("--role is only valid with an include decision.")
         if a.role and wid in records and records[wid]["role"] != a.role:
             raise Error("This record already has a different role; do not relabel an exposed development work.")
-        event = {"work_id": wid, "discovery": a.discovery, "decision": a.decision, "reason": a.reason}
+        scope = run.eligibility_hash()
+        event = {"work_id": wid, "discovery": a.discovery, "decision": a.decision, "reason": a.reason,
+                 "eligibility_hash": scope}
         if a.role:
             event["role"] = a.role
+        prior = {k: e for k, e in run.current_screening().items() if e["work_id"] == wid}
+        for previous in prior.values():
+            if all(previous.get(k) == v for k, v in event.items()):
+                return previous
+        record = records.get(wid, {})
+        conflict = any(e["decision"] != a.decision or e["discovery"] == a.discovery for e in prior.values())
+        if not prior and run.registered(record, scope) and a.decision != "include":
+            conflict = True
+        if conflict and not a.adjudicate:
+            raise Error("This conflicts with an existing decision or registered work. "
+                        "Recheck eligibility and use screen --adjudicate with a reason to supersede it.")
+        if a.adjudicate:
+            event["supersedes"] = sorted(prior)
         key = a.discovery + "/" + wid
-        if key in decisions and decisions[key] != event:
-            raise Error("This candidate already has a decision in this batch.")
-        if a.decision == "include" and wid not in records:
-            added = add(api, records, wid, a.role or "relevant", "screened from " + key + ": " + a.reason)
+        if key in decisions:
+            key += "/" + digest(event)
+        if a.decision == "include" and not record.get("work"):
+            added = add(api, records, wid, a.role or record.get("role", "relevant"),
+                        "screened from " + key + ": " + a.reason, eligibility_hash=scope, screened=True)
             if not added["work_id"]:
                 raise Error("The screened work could not be resolved. Retry after checking its ID.")
+            if added["work_id"] != wid:
+                raise Error("The candidate now resolves to a different Work ID. Refresh the discovery batch.")
             run.put("records", records)
         decisions[key] = event
+        # Apply an adjudication to every previously screened route, including random pilots.
+        # Preserve the original decisions and link each correction to its source.
+        if a.adjudicate:
+            for uid in {e["discovery"] for e in prior.values()} - {a.discovery}:
+                correction = dict(event, discovery=uid, adjudicated_from=key)
+                decisions[uid + "/" + wid + "/" + digest(correction)] = correction
         run.put("screening", decisions)
         return event
     raise Error("Unknown command.")

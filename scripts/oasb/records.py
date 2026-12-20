@@ -13,9 +13,15 @@ PROTECTED = ("validation", "benchmark")
 
 
 def discovered_ids(run):
-    """IDs shown in discovery batches, whether or not they were subsequently screened."""
-    return {row["id"] for path in (run.root / "discovery").glob("*.json")
-            for row in run.get("discovery/" + path.stem)["rows"]}
+    """All candidates shown to the builder, even under earlier eligibility criteria."""
+    shown = set()
+    for path in (run.root / "discovery").glob("*.json"):
+        batch = run.get("discovery/" + path.stem)
+        shown.update(row["id"] for row in batch["rows"])
+        # Earlier multi-seed calls displayed the full candidate-to-seeds map before
+        # truncating rows. Single-seed maps hold counts. protected_hits stayed private.
+        shown.update(wid for wid, seeds in batch.get("seed_links", {}).items() if isinstance(seeds, list))
+    return shown
 
 
 def exposure(run):
@@ -29,23 +35,35 @@ def exposed_holdouts(run, records):
     return sorted(protected & {i for e in exposure(run) for i in e["ids"]})
 
 
-def add(api, records, raw, role, source):
+def add(api, records, raw, role, source, *, eligibility_hash, screened=False):
     alias, item = api.resolve(raw)
     key = work_id(item) if item is not None else alias
     previous = next((k for k, r in records.items() if alias in r["aliases"]), None)
     existing = [records[k] for k in dict.fromkeys([previous, key]) if k in records]
     if any(r["role"] != role for r in existing):
         raise Error(f"{alias} already belongs to another role. Use develop to retire a holdout.")
-    if previous and item is None and records[previous]["work"]:
+    if item is None and any(r["work"] for r in existing):
         raise Error(f"Previously resolved record {alias} now returned 404. Reconcile its identity.")
     aliases = {alias}
     sources = {source}
+    registrations = set()
     for record in existing:
         aliases.update(record["aliases"])
         sources.update(record["sources"])
+        registrations.update(record.get("previous_registrations", []))
+        if record.get("eligibility_hash") and not record.get("screened"):
+            registrations.add(record["eligibility_hash"])
     if previous and previous != key:
         del records[previous]
-    records[key] = {**(existing[-1] if existing else {}), "role": role, "aliases": sorted(aliases), "sources": sorted(sources), "work": item}
+    records[key] = {**(existing[-1] if existing else {}), "role": role, "aliases": sorted(aliases),
+                    "sources": sorted(sources), "work": item, "eligibility_hash": eligibility_hash,
+                    "screened": screened}
+    if not screened:
+        registrations.discard(eligibility_hash)
+    if registrations:
+        records[key]["previous_registrations"] = sorted(registrations)
+    else:
+        records[key].pop("previous_registrations", None)
     return {"identifier": alias, "work_id": key if item else None, "role": role}
 
 
@@ -200,14 +218,16 @@ def sample_added(run, api, args, protected, window):
     draw = min(100, args.size * 5)
     obj = windowed(dict(current["final"]["oqo"]), window)
     obj.update(sample=draw, seed=str(args.seed))
-    result = api.run(obj, draw, DISCOVERY_FIELDS)
+    result = api.run(obj, draw, DISCOVERY_FIELDS, include_pulled=current["pulled"]["include_pulled"])
     drawn = [w for w in result["rows"] if work_id(w) not in protected]
     hidden = sorted({work_id(w) for w in result["rows"]} & protected)
-    old = api.members(previous["final"]["oqo"], [work_id(w) for w in drawn]) if drawn else set()
+    old = api.members(previous["final"]["oqo"], [work_id(w) for w in drawn],
+                      include_pulled=previous["pulled"]["include_pulled"]) if drawn else set()
     added = [w for w in drawn if work_id(w) not in old]
     rows = [{"id": work_id(w), "title": w.get("display_name"), "year": w.get("publication_year"),
              "abstract": abstract(w)} for w in added[:args.size]]
     data = {"at": now(), "route": "sample-added", "route_kind": "text", "oql": result["oql"], "oqo": result["oqo"],
+            "include_pulled": current["pulled"]["include_pulled"],
             "previous_oql": previous["final"]["oql"], "previous_at": previous["at"], "current_at": current["at"],
             "drawn": len(drawn), "added_in_draw": len(added), "rows": rows, "protected_hits": hidden}
     uid = run.snapshot("discovery", data)
@@ -226,14 +246,16 @@ def sample_removed(run, api, args, protected, window):
     draw = min(100, args.size * 5)
     obj = windowed(dict(previous["final"]["oqo"]), window)
     obj.update(sample=draw, seed=str(args.seed))
-    result = api.run(obj, draw, DISCOVERY_FIELDS)
+    result = api.run(obj, draw, DISCOVERY_FIELDS, include_pulled=previous["pulled"]["include_pulled"])
     drawn = [w for w in result["rows"] if work_id(w) not in protected]
     hidden = sorted({work_id(w) for w in result["rows"]} & protected)
-    kept = api.members(current["final"]["oqo"], [work_id(w) for w in drawn]) if drawn else set()
+    kept = api.members(current["final"]["oqo"], [work_id(w) for w in drawn],
+                       include_pulled=current["pulled"]["include_pulled"]) if drawn else set()
     removed = [w for w in drawn if work_id(w) not in kept]
     rows = [{"id": work_id(w), "title": w.get("display_name"), "year": w.get("publication_year"),
              "abstract": abstract(w)} for w in removed[:args.size]]
     data = {"at": now(), "route": "sample-removed", "route_kind": "text", "oql": result["oql"], "oqo": result["oqo"],
+            "include_pulled": previous["pulled"]["include_pulled"],
             "previous_oql": previous["final"]["oql"], "current_oql": current["final"]["oql"],
             "previous_at": previous["at"], "current_at": current["at"],
             "drawn": len(drawn), "removed_in_draw": len(removed), "rows": rows, "protected_hits": hidden}
@@ -253,7 +275,7 @@ def discover(run, api, args):
     hidden = set()   # protected works a batch surfaced but did not show; kept for capture-recapture only
     window_note = {r["column_id"].removesuffix("_publication_date"): r["value"] for r in window} or None
     if args.action == "neighbors":
-        records = run.get("records")
+        records = run.current_records()
         raw_ids = getattr(args, "work_ids", None) or [args.work_id]
         wids = list(dict.fromkeys(w.upper() for w in raw_ids))
         for wid in wids:
@@ -378,6 +400,7 @@ def discover(run, api, args):
             ranked.append(dict(row, matched_seeds=seed_links[r_id], seed_count=len(seed_links[r_id])))
         ranked.sort(key=lambda r: (-r["seed_count"], -(r["year"] or 0), r["id"]))
         rows = ranked if fetch_all else ranked[:args.size]
+        seed_links = {row["id"]: row["matched_seeds"] for row in rows}
         data = {"at": now(), "route": "neighbors", "direction": args.direction, "route_kind": route_kind(args.direction),
                 "seed": wids[0], "seeds": wids, "seed_links": seed_links, "skipped_seeds": skipped,
                 "per_seed_totals": per_seed_totals, "pages": total_pages, "date_window": window_note,
@@ -397,7 +420,7 @@ def discover(run, api, args):
         query, expected = final_query(strategy)
         parsed = api.validate(query)
         check_translation(parsed["oqo"], strategy.get("corpus", "core"), expected,
-                          expected_tokens(core(strategy), strategy.get("limits", {}), excluded(strategy)))
+                          expected_tokens(core(strategy), strategy.get("limits", {}), excluded(strategy), strategy.get("combine")))
     else:
         parsed = api.validate(args.oql)
     obj = dict(parsed["oqo"])
@@ -429,6 +452,7 @@ def discover(run, api, args):
     # "sample-top" and "sample-prior-reviews" batches are not random samples of the strategy, so precision() ignores them.
     route_name = "sample-prior-reviews" if prior_reviews else ("sample-top" if top else args.action)
     data = {"at": now(), "route": route_name, "route_kind": "text", "order": order,
+            "include_pulled": api.include_pulled,
             "oql": result["oql"], "oqo": result["oqo"], "date_window": window_note, "rows": rows,
             "protected_hits": sorted({work_id(w) for w in result["rows"]} & protected)}
     uid = run.snapshot("discovery", data)

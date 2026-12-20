@@ -181,7 +181,7 @@ def parse_combine(text, names):
     tree = expr()
     if peek() is not None:
         raise Error(f"Unexpected {peek()!r} in combine.")
-    used = set(re.findall(r"[A-Za-z][\w-]*", text)) - {"and", "or", "AND", "OR", "And", "Or"}
+    used = tree_ids(tree)
     if used != set(names):
         raise Error("combine must reference every search block exactly as the strategy defines them: "
                     + ", ".join(sorted(set(names) - used)) + " missing.")
@@ -220,10 +220,17 @@ def assign(tree, name, value):
     return out[0] if len(out) == 1 else (op, out)
 
 
-def tree_ids(tree):
+def tree_occurrences(tree):
+    """Yield one ID per rendered clause, including repeated uses in different branches."""
     if isinstance(tree, str):
-        return {tree}
-    return set().union(*(tree_ids(p) for p in tree[1]))
+        yield tree
+    else:
+        for part in tree[1]:
+            yield from tree_occurrences(part)
+
+
+def tree_ids(tree):
+    return set(tree_occurrences(tree))
 
 
 def failing(tree, values):
@@ -333,8 +340,20 @@ def block_leaves(block):
             + (1 if "has_abstract" in block else 0))
 
 
-def expected_leaves(blocks, limits=None, excludes=()):
-    return sum(block_leaves(b) for b in [*blocks, *excludes]) + limit_leaves(limits)
+def rendered_blocks(blocks, excludes, combine):
+    """Mirror oql(): expand the search tree and append each exclusion once."""
+    if combine is None:
+        yield from blocks
+    else:
+        by_id = {b["id"]: b for b in blocks}
+        tree = parse_combine(combine, by_id) if isinstance(combine, str) else combine
+        for name in tree_occurrences(tree):
+            yield by_id[name]
+    yield from excludes
+
+
+def expected_leaves(blocks, limits=None, excludes=(), combine=None):
+    return sum(block_leaves(b) for b in rendered_blocks(blocks, excludes, combine)) + limit_leaves(limits)
 
 
 def term_tokens(term):
@@ -362,9 +381,9 @@ def limit_tokens(limits):
     return out
 
 
-def expected_tokens(blocks, limits=None, excludes=()):
+def expected_tokens(blocks, limits=None, excludes=(), combine=None):
     """Words each strategy term, topic and limit must leave in OpenAlex's query object."""
-    return [t for b in [*blocks, *excludes] for t in block_tokens(b)] + limit_tokens(limits)
+    return [t for b in rendered_blocks(blocks, excludes, combine) for t in block_tokens(b)] + limit_tokens(limits)
 
 
 def core(strategy):
@@ -379,7 +398,7 @@ def final_query(strategy):
     """The delivered query and its leaf count."""
     blocks, ex, limits = core(strategy), excluded(strategy), strategy.get("limits", {})
     return (oql(blocks, limits, strategy.get("corpus", "core"), ex, strategy.get("combine")),
-            expected_leaves(blocks, limits, ex))
+            expected_leaves(blocks, limits, ex, strategy.get("combine")))
 
 
 # A whole term that is one quoted hyphenated token, such as "open-field" (not stemmed "...").
@@ -489,8 +508,9 @@ def rescue_expectation(strategy, direction="both", topics=None):
     gate_leaves = len(topic_ids(topics)) if topics else sum(block_leaves(b) for b in blocks)
     gate_tokens = [t for tid in topic_ids(topics) for t in tokens(tid)] if topics else \
         [t for b in blocks for t in block_tokens(b)]
-    count = 1 + gate_leaves + sets * expected_leaves(blocks, limits, ex) + limit_leaves(limits)
-    words = tokens(False) + gate_tokens + sets * expected_tokens(blocks, limits, ex) + limit_tokens(limits)
+    combine = strategy.get("combine")
+    count = 1 + gate_leaves + sets * expected_leaves(blocks, limits, ex, combine) + limit_leaves(limits)
+    words = tokens(False) + gate_tokens + sets * expected_tokens(blocks, limits, ex, combine) + limit_tokens(limits)
     return count, words
 
 

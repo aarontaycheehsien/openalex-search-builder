@@ -42,6 +42,8 @@ Every run lives in a stateful workspace (`-w runs/<name>`) where every query, sc
   - **`pulled`:** `exclude` (default — retracted, withdrawn, and removed works stay out) or `include`.
 - `scope --confirm --note "..."` hashes the approved blocks, roles, protocol, limits, corpus, and `pulled` view into `scope.json`. `eval` refuses to run until scope is approved, and if any of those inputs change later, it stops and names exactly what changed (editing a block's rationale text alone does not trigger re-confirmation).
 
+**Reopening an older workspace?** Run `python scripts/oasb.py -w runs/<name> doctor --offline`. When the question or eligibility changes, or older evidence lacks those settings, history is preserved and unverified decisions are omitted from current estimates. Re-register eligible known works, reassess candidates and draw a fresh random pilot. See the [CLI reference](docs/cli-reference.md#phase-b--known-works--dual-route-discovery) for resolving conflicts with `screen --adjudicate`.
+
 ### Step 3 — Known works, discovery & holdout separation (`resolve`, `sample`, `neighbors`, `screen`)
 
 ![Inside Step 3: Dual-Route Discovery and Holdout Separation](docs/images/discovery-holdout-barrier.jpg)
@@ -102,6 +104,8 @@ Each delivery under `reports/<evaluation-id>/` produces:
 - **`audit.md`** — Human-readable peer-review report containing scope decisions, block counts and leave-one-out ablation, missing-abstract attrition, separate recall tables with 95% Wilson intervals, pilot precision, missed-work causes, revision history, 6-domain PRESS critique, and a **16-item draft PRISMA-S checklist**.
 - **`prisma-s.json`** — Machine-readable draft PRISMA-S checklist (Rethlefsen et al., 2021).
 - **`validation.json`** — Complete JSON evidence archive.
+
+If live evidence changes at delivery, inspect the saved evaluation and renew the critique before retrying. If export verification fails, keep `checkpoint.sqlite3` and rerun `export --report ID` to repair completed files locally.
 
 Running `export` writes deduplicated **`results.csv`**, **`results.ris`** (ready for Zotero, EndNote, Rayyan, or Covidence), **`results.jsonl`**, and **`export-manifest.json`** under `exports/<report-id>/`.
 

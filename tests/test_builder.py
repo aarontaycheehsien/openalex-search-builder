@@ -49,6 +49,7 @@ class Index:
 
     def __init__(self):
         self.source = {}
+        self.pilot_ids = (1, 2, 3)
         self.include_pulled = False
         self.pulled_ids = set()      # works OpenAlex marks as pulled in this synthetic index
 
@@ -83,7 +84,7 @@ class Index:
 
     def run(self, q, size=1, fields="id", include_pulled=None):
         if isinstance(q, dict):
-            return {"oqo": q, "oql": "pilot", "rows": [{"id": f"W{i}", "display_name": f"title {i}"} for i in (1, 2, 3)], "count": 3}
+            return {"oqo": q, "oql": "pilot", "rows": [{"id": f"W{i}", "display_name": f"title {i}"} for i in self.pilot_ids], "count": len(self.pilot_ids)}
         oq = self.validate(q)["oqo"]
         return {"oqo": oq, "oql": q, "rows": [], "count": len(self.members(oq, ["W1", "W2", "W3"], include_pulled))}
 
@@ -130,7 +131,7 @@ def rescue_oqo(nested_corpus=None, terms=("telemedicine", "telehealth", "rural",
         {"column_id": "cited_by", "operator": "in", "value": nested}]}
 
 
-class WorkspaceTests(unittest.TestCase):
+class WorkspaceFixture:
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -152,6 +153,44 @@ class WorkspaceTests(unittest.TestCase):
         write(file, dict.fromkeys(("scope", "vocabulary", "boolean_and_fields", "limits", "retrieval", "limitations"), "Reviewed synthetic test case.") | {"decision": "ready"})
         return self.call("review", str(file))
 
+    def reconfirm(self, strategy):
+        self.run.put("strategy", strategy)
+        self.call("scope", "--confirm", "--note", "revised fixture")
+
+    def deliver(self):
+        self.call("eval")
+        self.attach_critique()
+        return Path(self.call("report")["report"])
+
+    def patch_rescue(self, counts, slow=()):
+        """Rescue validation/run/members fakes: per-direction counts, hits and optional timeouts."""
+        real_val, real_run = self.api.validate, self.api.run
+        def direction(q):
+            return "citing" if "it cites a work" in q else "cited-by"
+        def fake_val(q):
+            if "doesn't have an abstract" not in q:
+                return real_val(q)
+            out = {"oqo": rescue_oqo(), "oql": q, "validation": {"valid": True, "warnings": []},
+                   "check": {"estimate": {"seconds": 9.0 if direction(q) in slow else 2.0, "budget_seconds": 10.0}}}
+            out["oqo"] = dict(out["oqo"], tag=direction(q))   # distinct query objects per direction
+            return out
+        def fake_run(q, size=1, fields="id", include_pulled=None):
+            if isinstance(q, dict):
+                return {"oqo": q, "oql": "no_abs", "rows": [], "count": 1}
+            if "doesn't have an abstract" in q:
+                if counts[direction(q)] is None:
+                    raise Error('OpenAlex HTTP 500: {"errors":[{"type":"es_error","message":"Connection timed out"}]}')
+                return {"oqo": fake_val(q)["oqo"], "oql": q, "rows": [], "count": counts[direction(q)]}
+            return real_run(q, size, fields, include_pulled)
+        def fake_members(obj, ids, include_pulled=None):
+            if obj.get("tag"):
+                return set(ids) & ({"W2"} if obj["tag"] == "cited-by" else {"W2", "W3"})
+            return Index.members(self.api, obj, ids, include_pulled)
+        return (patch.object(self.api, "validate", side_effect=fake_val), patch.object(self.api, "run", side_effect=fake_run),
+                patch.object(self.api, "members", side_effect=fake_members))
+
+
+class WorkspaceTests(WorkspaceFixture, unittest.TestCase):
     def test_diagnoses_revision_and_revalidation(self):
         data = self.call("eval")
         self.assertEqual(data["misses"], {"W2": ["block/setting"]})
@@ -242,10 +281,6 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(Error):
             check(self.strategy)
 
-    def reconfirm(self, strategy):
-        self.run.put("strategy", strategy)
-        self.call("scope", "--confirm", "--note", "revised fixture")
-
     def test_exclude_and_combine_evaluation(self):
         s = dict(self.strategy, combine="delivery or setting")
         s["blocks"] = [*s["blocks"], {"id": "hosp", "role": "exclude", "field": "title", "terms": ["hospital"],
@@ -316,11 +351,6 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("No abstract", data["miss_details"]["W2"]["note"])
         self.assertEqual(data["miss_details"]["W2"]["failed"], ["block/setting"])
 
-    def deliver(self):
-        self.call("eval")
-        self.attach_critique()
-        return Path(self.call("report")["report"])
-
     def test_export_resumes_and_writes_formats(self):
         records = [{"id": f"https://openalex.org/W{i}", "display_name": t, "doi": f"https://doi.org/10.1/{i}",
                     "publication_year": 2020, "type": "article", "ids": {"pmid": f"https://pubmed.ncbi.nlm.nih.gov/{i}"},
@@ -360,7 +390,8 @@ class WorkspaceTests(unittest.TestCase):
         for line in ("SN  - 0002-936X", "SN  - 1538-7488", "PB  - Lippincott Williams & Wilkins",
                      "KW  - telemedicine", "KW  - rural health care", "AU  - Ada Lovelace"):
             self.assertIn(line + "\n", ris)
-        row = next(__import__("csv").DictReader(open(folder / "results.csv", encoding="utf-8")))
+        with (folder / "results.csv").open(encoding="utf-8") as stream:
+            row = next(__import__("csv").DictReader(stream))
         self.assertEqual((row["issn"], row["publisher"], row["keywords"]),
                          ("0002-936X; 1538-7488", "Lippincott Williams & Wilkins", "telemedicine; rural health care"))
         self.assertEqual(json.loads((folder / "export-manifest.json").read_text())["report"], report.name)
@@ -648,37 +679,11 @@ class WorkspaceTests(unittest.TestCase):
         self.api.include_pulled = False          # export must set the delivered view itself
         out = self.call("export")
         self.assertTrue(out["include_pulled"] and self.api.include_pulled)
-        rows = list(__import__("csv").DictReader(open(Path(out["directory"]) / "results.csv", encoding="utf-8")))
+        with (Path(out["directory"]) / "results.csv").open(encoding="utf-8") as stream:
+            rows = list(__import__("csv").DictReader(stream))
         self.assertEqual((rows[0]["is_pulled"], rows[0]["is_retracted"]), ("True", "True"))
         with self.assertRaises(Error):
             check(dict(self.strategy, pulled="hide"))
-
-    def patch_rescue(self, counts, slow=()):
-        """Rescue validation/run/members fakes: per-direction counts, hits and optional timeouts."""
-        real_val, real_run = self.api.validate, self.api.run
-        def direction(q):
-            return "citing" if "it cites a work" in q else "cited-by"
-        def fake_val(q):
-            if "doesn't have an abstract" not in q:
-                return real_val(q)
-            out = {"oqo": rescue_oqo(), "oql": q, "validation": {"valid": True, "warnings": []},
-                   "check": {"estimate": {"seconds": 9.0 if direction(q) in slow else 2.0, "budget_seconds": 10.0}}}
-            out["oqo"] = dict(out["oqo"], tag=direction(q))   # distinct query objects per direction
-            return out
-        def fake_run(q, size=1, fields="id", include_pulled=None):
-            if isinstance(q, dict):
-                return {"oqo": q, "oql": "no_abs", "rows": [], "count": 1}
-            if "doesn't have an abstract" in q:
-                if counts[direction(q)] is None:
-                    raise Error('OpenAlex HTTP 500: {"errors":[{"type":"es_error","message":"Connection timed out"}]}')
-                return {"oqo": fake_val(q)["oqo"], "oql": q, "rows": [], "count": counts[direction(q)]}
-            return real_run(q, size, fields, include_pulled)
-        def fake_members(obj, ids, include_pulled=None):
-            if obj.get("tag"):
-                return set(ids) & ({"W2"} if obj["tag"] == "cited-by" else {"W2", "W3"})
-            return Index.members(self.api, obj, ids, include_pulled)
-        return (patch.object(self.api, "validate", side_effect=fake_val), patch.object(self.api, "run", side_effect=fake_run),
-                patch.object(self.api, "members", side_effect=fake_members))
 
     def test_rescue_both_runs_two_queries_and_export_deduplicates(self):
         report = self.deliver()
@@ -709,6 +714,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(seen, ["cited-by", "citing"])
         self.assertTrue(exp["complete"])
         self.assertEqual((exp["received"], exp["unique_records"], exp["duplicates_across_queries"]), (5, 4, 1))
+        self.assertFalse(exp["count_discrepancy"])
         self.assertEqual(self.call("export", "--rescue", "--estimate")["remaining_pages"], 0)
         # A rescue rerun in another direction must not resume the old checkpoint.
         a, b, c = self.patch_rescue({"cited-by": 2, "citing": 3})
@@ -917,6 +923,26 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("about 82% of references", items["Citation searching"]["text"])
         self.assertIn("1 batch(es) of OpenAlex related works", items["Other methods"]["text"])
 
+    def test_rescue_estimate_includes_abstract_count_even_without_citations(self):
+        self.deliver()
+        for refs, expected in [([], 10), (["W8", "W9"], 21)]:
+            with self.subTest(refs=refs), patch("oasb.rescue.export_source", return_value=({"W1": refs}, {})):
+                est = self.call("rescue", "--estimate")
+                self.assertEqual(est["abstract_count_credits"], 10)
+                self.assertEqual(est["estimated_credits"], expected)
+                self.assertEqual(est["estimated_usd"], round(expected * 0.0001, 4))
+                self.assertEqual(est["parts"][0]["paging_credits"], 0)
+
+    def test_rescue_estimate_counts_shared_query_once_across_walks(self):
+        self.deliver()
+        validate, run, members = self.patch_rescue({"cited-by": 2, "citing": 3})
+        with validate, run as execute, members as intersect:
+            est = self.call("rescue", "--estimate", "--method", "walk", "--direction", "both")
+            execute.assert_not_called()
+            intersect.assert_not_called()
+        self.assertEqual([p["known_work_credits"] for p in est["parts"]], [10, 10])
+        self.assertEqual(est["estimated_credits"], 10 + 2 * (10 + 10))
+
     def test_reference_list_rescue_end_to_end(self):
         self.strategy["limits"] = {"to_date": "2020-12-31"}
         self.reconfirm(self.strategy)
@@ -994,9 +1020,10 @@ class WorkspaceTests(unittest.TestCase):
         first = self.call("eval")                                     # final retrieves W1
         self.assertIsNone(first["revision"])
         self.assertEqual(first["precision"]["screened"], 0)
+        self.api.pilot_ids = (1, 4)
         sample = self.call("sample", "--from-strategy", "--size", "3")
         self.call("screen", sample["discovery"], "W1", "include", "--reason", "eligible")
-        self.call("screen", sample["discovery"], "W2", "exclude", "--reason", "not rural")
+        self.call("screen", sample["discovery"], "W4", "exclude", "--reason", "not rural")
         prec = self.call("eval")["precision"]
         self.assertEqual((prec["screened"], prec["strict"]["precision"], prec["strict"]["ci95"]), (2, 0.5, wilson(1, 2)))
         self.assertEqual(prec["strict"]["estimated_eligible_records"][1], 0)   # 50% of 1 record rounds to 0
@@ -1005,12 +1032,14 @@ class WorkspaceTests(unittest.TestCase):
         second = self.call("eval")
         self.assertEqual(second["revision"]["development_gained"], ["W2"])
         self.assertEqual(second["precision"]["samples_of_earlier_strategies"], 1)   # old sample is stale now
+        self.api.pilot_ids = (1, 2, 3)
         added = self.call("sample", "--added", "--size", "5")
         self.assertEqual(([c["id"] for c in added["candidates"]], added["drawn"], added["added_in_draw"]), (["W2"], 2, 1))
-        self.call("screen", added["discovery"], "W2", "include", "--reason", "eligible after all")
+        self.call("screen", added["discovery"], "W2", "include", "--reason", "eligible")
+        self.api.pilot_ids = (1, 5)
         fresh = self.call("sample", "--from-strategy", "--size", "3", "--seed", "7")
         self.call("screen", fresh["discovery"], "W1", "include", "--reason", "eligible")
-        self.call("screen", fresh["discovery"], "W2", "unclear", "--reason", "setting unclear")
+        self.call("screen", fresh["discovery"], "W5", "unclear", "--reason", "setting unclear")
         self.call("eval")
         self.attach_critique()
         report = Path(self.call("report")["report"])
@@ -1042,7 +1071,8 @@ class WorkspaceTests(unittest.TestCase):
         write(self.run.root / "discovery" / ("a" * 32 + ".json"), {"route": "sample", "route_kind": "text", "rows": rows(["W10", "W11", "W12"]), "protected_hits": []})
         write(self.run.root / "discovery" / ("b" * 32 + ".json"), {"route": "neighbors", "direction": "citing", "route_kind": "citation",
                                                                "rows": rows(["W11", "W13"]), "protected_hits": ["W12"]})
-        write(self.run.root / "screening.json", {f"{b * 32}/{w}": {"work_id": w, "discovery": b * 32, "decision": d, "reason": "r"}
+        write(self.run.root / "screening.json", {f"{b * 32}/{w}": {"work_id": w, "discovery": b * 32, "decision": d, "reason": "r",
+                                                                "eligibility_hash": self.run.eligibility_hash()}
                                                  for b, w, d in [("a", "W10", "include"), ("a", "W11", "include"), ("a", "W12", "include"),
                                                                  ("b", "W13", "include"), ("b", "W11", "include")]})
         c = capture_recapture(self.run)
@@ -1055,7 +1085,7 @@ class WorkspaceTests(unittest.TestCase):
         write(self.run.root / "discovery" / ("b" * 32 + ".json"), batch)
         c = capture_recapture(self.run)
         self.assertEqual((c["both_routes"], "predate" in c["note"]), (1, True))
-        self.assertEqual(self.call("eval")["capture_recapture"], {"diagnostic": c["message"]})   # compact in eval
+        self.assertEqual(self.call("eval")["capture_recapture"], {"diagnostic": capture_recapture(self.run, public=True)["message"]})
         self.attach_critique()
         report = Path(self.call("report")["report"])
         self.assertNotIn("capture–recapture", (report / "audit.md").read_text())                   # not reported
@@ -1064,7 +1094,8 @@ class WorkspaceTests(unittest.TestCase):
         text_ids, cite_ids = [f"W{100 + i}" for i in range(25)], [f"W{113 + i}" for i in range(25)]
         write(self.run.root / "discovery" / ("a" * 32 + ".json"), {"route": "sample", "rows": rows(text_ids), "protected_hits": []})
         write(self.run.root / "discovery" / ("b" * 32 + ".json"), {"route": "neighbors", "direction": "citing", "rows": rows(cite_ids), "protected_hits": []})
-        write(self.run.root / "screening.json", {f"x/{w}": {"work_id": w, "discovery": "x", "decision": "include", "reason": "r"}
+        write(self.run.root / "screening.json", {f"x/{w}": {"work_id": w, "discovery": "x", "decision": "include", "reason": "r",
+                                                           "eligibility_hash": self.run.eligibility_hash()}
                                                  for w in set(text_ids) | set(cite_ids)})
         c = capture_recapture(self.run)
         self.assertEqual((c["both_routes"], c["observed"]), (12, 38))
@@ -1635,6 +1666,10 @@ class ClientTests(unittest.TestCase):
                 "d/" + g0: {"work_id": g0, "decision": "include", "reason": "on reflection"},   # an include anywhere counts
                 "c/" + g1: {"work_id": g1, "decision": "unclear", "reason": "design unclear"},
                 "c/W1": {"work_id": "W1", "decision": "include", "reason": "not in the review"}})
+            archive = json.loads((report / "validation.json").read_text())
+            archive.update(screening=json.loads((folder / "run/screening.json").read_text()),
+                           discovery_ids=[g0, g1, "W1", gold_ids[2]])
+            write(report / "validation.json", archive)
             row = bench.score(case, folder, FakeBench(), report, explain=True)
             sc = row["screening"]
             self.assertEqual((sc["gold_seen_in_discovery"], sc["gold_screened"], sc["gold_included"], sc["gold_unclear"],

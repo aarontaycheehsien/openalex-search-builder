@@ -19,6 +19,7 @@ Modes:
       Compares reference-list rescue across `--min-links` thresholds and
       `--keywords-gate` (off vs. on) against the fixture's resolved gold set.
 
+Impact and keywords use the fixture cutoff and refuse conflicting strategy dates.
 Frozen held-out fixtures (`suite == "frozen"`) are refused in all modes.
 """
 import argparse
@@ -149,17 +150,30 @@ def gold_profile(case, api):
     }
 
 
+def replay_strategy(case, strategy):
+    """Compare terms and fields only within the fixture's publication window."""
+    check(strategy)
+    limits = dict(strategy.get("limits", {}))
+    if "to_date" in limits and limits["to_date"] != case["to_date"]:
+        raise Error(f"Replay requires the fixture publication cutoff {case['to_date']}, "
+                    f"but the strategy specifies {limits['to_date']}.")
+    limits["to_date"] = case["to_date"]
+    if limits.get("from_date", "") > case["to_date"]:
+        raise Error("The strategy starts after the fixture publication cutoff.")
+    return dict(strategy, limits=limits)
+
+
 def build_replay_workspace(tmp, case, strategy, api):
-    limits = dict(strategy.get("limits") or {})
-    limits.setdefault("to_date", case["to_date"])
-    strategy = dict(strategy, limits=limits)
+    strategy = replay_strategy(case, strategy)
     ws = Run(Path(tmp) / "replay")
     ws.init(case["question"], [], "standard")
     ws.put("strategy", strategy)
     records = {}
     items, unresolved = resolve_gold(case, api)
+    eligibility_hash = ws.eligibility_hash()
     for wid, item in sorted(items.items()):
-        records[wid] = {"role": "seed", "aliases": [wid], "sources": ["gold-replay"], "work": item}
+        records[wid] = {"role": "seed", "aliases": [wid], "sources": ["gold-replay"], "work": item,
+                        "eligibility_hash": eligibility_hash}
     ws.put("records", records)
     key = ws.scope_key()
     from oasb.store import digest
@@ -189,10 +203,8 @@ def replay_impact(case, strategy, api):
 
 
 def replay_keywords(case, strategy, api):
-    check(strategy)
-    limits = dict(strategy.get("limits") or {})
-    limits.setdefault("to_date", case["to_date"])
-    strategy = dict(strategy, limits=limits)
+    strategy = replay_strategy(case, strategy)
+    limits = strategy["limits"]
     corpus = strategy.get("corpus", "core")
     api.include_pulled = PULLED_VIEWS[pulled_view(strategy)]
     items, unresolved = resolve_gold(case, api)
@@ -203,8 +215,8 @@ def replay_keywords(case, strategy, api):
     def score_blocks(bs):
         q = oql(bs, limits, corpus, excludes, tree)
         parsed = api.validate(q)
-        check_translation(parsed["oqo"], corpus, expected_leaves(bs, limits, excludes),
-                          expected_tokens(bs, limits, excludes))
+        check_translation(parsed["oqo"], corpus, expected_leaves(bs, limits, excludes, tree),
+                          expected_tokens(bs, limits, excludes, tree))
         res = api.run(parsed["oql"])
         hits = api.members(res["oqo"], gold_ids) if (res["count"] and gold_ids) else set()
         return res["count"], hits
