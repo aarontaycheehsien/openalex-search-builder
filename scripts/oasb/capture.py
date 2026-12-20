@@ -30,6 +30,8 @@ the workflow's own eligibility judgements, not as a count of a review's studies.
 import json
 import math
 
+from .records import DEVELOPMENT
+
 TEXT, CITATION = "text", "citation"
 # Demoted to a diagnostic (2026-11-26): in ten blind runs the overlap was 0-5 works, the 95% intervals spanned
 # 1.1-2 times the estimate, two runs on one review differed up to twofold, and discovery completeness tracked
@@ -63,11 +65,14 @@ def chapman(n1, n2, m):
     return estimate, [max(observed, estimate - half), estimate + half]
 
 
-def capture_recapture(run):
-    """Estimate from the workspace's own discovery batches and screening decisions; no API calls."""
+def capture_recapture(run, *, public=False):
+    """Estimate from current decisions. Only the private archive may count protected works."""
     folder = run.root / "discovery"
-    screening = run.get("screening") if (run.root / "screening.json").is_file() else {}
+    screening = run.current_screening()
     eligible = {e["work_id"] for e in screening.values() if e["decision"] == "include"}
+    if public:
+        eligible.intersection_update(wid for wid, rec in run.current_records().items()
+                                     if rec["role"] in DEVELOPMENT)
     seen = {TEXT: set(), CITATION: set()}
     batches = {TEXT: 0, CITATION: 0}
     legacy = 0
@@ -77,12 +82,14 @@ def capture_recapture(run):
         batches[route] += 1
         if "protected_hits" not in batch:
             legacy += 1
-        seen[route] |= {r["id"] for r in batch.get("rows", [])} | set(batch.get("protected_hits", []))
+        seen[route].update(r["id"] for r in batch.get("rows", []))
+        if not public:
+            seen[route].update(batch.get("protected_hits", []))
     text, citation = eligible & seen[TEXT], eligible & seen[CITATION]
     n1, n2, m = len(text), len(citation), len(text & citation)
     out = {"eligible_found": len(eligible), "text_route": n1, "citation_route": n2, "both_routes": m,
            "batches": batches, "method": "Chapman (1951) estimator, Seber (1970) variance", "caveat": CAVEAT}
-    if legacy:
+    if legacy and not public:
         out["note"] = (f"{legacy} discovery batch(es) predate the recording of hidden validation works, so a validation "
                        "work found again by them is not counted as a recapture (the estimate may be too high).")
     if n1 < MIN_ROUTE or n2 < MIN_ROUTE or m < MIN_BOTH:

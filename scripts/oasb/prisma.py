@@ -5,7 +5,9 @@ The item names and wording below follow its Table 1 (16 items). The tool fills w
 can support and marks the rest for the reviewer; it never reports on searches it did not run.
 """
 import json
-from collections import Counter
+from collections import Counter, defaultdict
+
+from .capture import CITATION as CITATION_ROUTE, route_of
 
 FILLED, PARTLY, REVIEWER, NA = "filled", "partly filled", "reviewer to complete", "not applicable"
 CITATION = "Rethlefsen et al. (2021), https://doi.org/10.1186/s13643-020-01542-z"
@@ -27,12 +29,16 @@ def limits_text(limits):
 
 
 def discovery(run):
-    """Development discovery routes recorded in the workspace (neighbors and sample batches)."""
-    folder = run.root / "discovery"
-    batches = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(folder.glob("*.json"))] if folder.is_dir() else []
-    screening = run.get("screening") if (run.root / "screening.json").is_file() else {}
-    included = sum(1 for e in screening.values() if e["decision"] == "include")
-    return batches, screening, included
+    """Group discovery batches by method, joining decisions to their actual source batch."""
+    decisions = defaultdict(list)
+    for event in run.current_screening().values():
+        decisions[event["discovery"]].append(event["decision"])
+    methods = defaultdict(list)
+    for path in sorted((run.root / "discovery").glob("*.json")):
+        batch = json.loads(path.read_text(encoding="utf-8"))
+        method = "citation" if route_of(batch) == CITATION_ROUTE else batch["route"]
+        methods[method].append((batch, decisions[path.stem]))
+    return methods
 
 
 def items(run, fresh, critic, scope_note):
@@ -41,11 +47,8 @@ def items(run, fresh, critic, scope_note):
     pulled = fresh["pulled"]
     at = fresh["at"]
     count = fresh["final"]["count"]
-    batches, screening, included = discovery(run)
-    # related_works is text similarity (embeddings), not citation searching: report it under other methods.
-    neighbors = [b for b in batches if b.get("route") == "neighbors" and b.get("direction") != "related"]
-    related = [b for b in batches if b.get("route") == "neighbors" and b.get("direction") == "related"]
-    samples = [b for b in batches if b.get("route") == "sample"]
+    batches = discovery(run)
+    neighbors = [b for b, _ in batches["citation"]]
     directions = Counter(b.get("direction") for b in neighbors)
     linked_on = sorted({b["at"][:10] for b in neighbors if b.get("at")})
     pulled_text = ("retracted, withdrawn and removed works excluded (include_pulled=false, OpenAlex's default view)"
@@ -53,14 +56,15 @@ def items(run, fresh, critic, scope_note):
 
     if neighbors:
         routes = ", ".join(f"{n} {d}" for d, n in sorted(directions.items()))
-        seeds = len({b.get("seed") for b in neighbors})
-        citation = (PARTLY, f"Citation searching was used during strategy development: {len(neighbors)} batch(es) of "
-                    f"OpenAlex citation links ({routes}) from {seeds} development work(s), with {len(screening)} candidate "
-                    f"decision(s) recorded and {included} included. These informed the strategy; they are not a separate "
-                    "set of records in this report. The links are OpenAlex's matched references, as of "
-                    f"{', '.join(linked_on) or 'the batch dates'}: about 82% of references to works in OpenAlex are "
-                    "linked, unmatched references are dropped and many records carry no reference list (OpenAlex "
-                    "documentation, November 2026); OpenAlex revised its links on 25 November 2026, so a rerun on "
+        seeds = {wid for b in neighbors for wid in (b.get("seeds") or [b.get("seed")]) if wid}
+        decisions = Counter(d for _, events in batches["citation"] for d in events)
+        citation = (PARTLY, f"Strategy development used {len(neighbors)} batch(es) of OpenAlex citation links "
+                    f"({routes}) from {len(seeds)} development work(s), with {decisions.total()} candidate "
+                    f"decision(s) recorded and {decisions['include']} included. These batches are separate from "
+                    "the primary search results. The links are OpenAlex's matched references as of "
+                    f"{', '.join(linked_on) or 'the batch dates'}. OpenAlex links about 82% of references to works "
+                    "in OpenAlex, drops unmatched references and lacks reference lists for many records (OpenAlex "
+                    "documentation, November 2026). OpenAlex revised its links on 25 November 2026, so a rerun on "
                     "another date can differ. If the optional no-abstract rescue (`rescue`) is run, report it here as a "
                     "supplementary citation search, with its manifest.")
     else:
@@ -69,12 +73,14 @@ def items(run, fresh, critic, scope_note):
                     "searching done outside the tool.")
 
     methods = []
-    if samples:
-        methods.append(f"{len(samples)} random-sample pilot(s) of candidate queries were screened during development to "
-                       "check precision and terminology; they were not a source of records.")
-    if related:
-        methods.append(f"{len(related)} batch(es) of OpenAlex related works (up to 10 nearest neighbours by text "
-                       "similarity, never reviews or retracted works) were screened during development.")
+    labels = {"sample": "random samples", "sample-top": "ranked results",
+              "sample-prior-reviews": "prior reviews", "sample-added": "records added by a revision",
+              "sample-removed": "records removed by a revision", "neighbors": "OpenAlex related works (text similarity)"}
+    for route, label in labels.items():
+        if group := batches.get(route):
+            screened = sum(bool(events) for _, events in group)
+            methods.append(f"Development used {len(group)} batch(es) of {label}. "
+                           f"Screening decisions were recorded for {screened} of these batches.")
     other = (PARTLY, " ".join(methods) + " Report any other methods.") if methods else \
         (REVIEWER, "Report any additional information sources or search methods.")
 

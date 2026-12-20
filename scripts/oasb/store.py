@@ -18,15 +18,15 @@ def digest(data):
 def write(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as f:
-        tmp = Path(f.name)
-        try:
+    f = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    tmp = Path(f.name)
+    try:
+        with f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.write("\n")
-        except BaseException:
-            tmp.unlink(missing_ok=True)
-            raise
-    os.replace(tmp, path)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def read(path):
@@ -85,6 +85,15 @@ class Run:
         with (self.root / (name + ".jsonl")).open("a", encoding="utf-8") as out:
             out.write(json.dumps(event, ensure_ascii=False) + "\n")
 
+    def logged_usd(self):
+        """A missing or damaged request log cannot establish a historical build cost."""
+        try:
+            with (self.root / "requests.jsonl").open(encoding="utf-8") as stream:
+                return round(sum(float(json.loads(line).get("cost_usd") or 0)
+                                 for line in stream if line.strip()), 6)
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+
     @contextmanager
     def locked(self):
         self.root.mkdir(exist_ok=True, parents=True)
@@ -137,11 +146,69 @@ class Run:
         raise Error("The scope changed since it was confirmed" + (f" ({changed})" if changed else "")
                     + '. Check it with scope, then run: scope --confirm --note "<what changed and why>".')
 
+    def eligibility_hash(self):
+        protocol = self.get("protocol")
+        return digest({k: protocol[k] for k in ("question", "eligibility")})
+
+    def screening_history(self):
+        return self.get("screening") if (self.root / "screening.json").is_file() else {}
+
+    def current_screening(self):
+        """One effective decision per batch and work. Preserve superseded events on disk."""
+        scope = self.eligibility_hash()
+        events = {k: e for k, e in self.screening_history().items() if e.get("eligibility_hash") == scope}
+        superseded = {old for e in events.values() for old in e.get("supersedes", [])}
+        return {k: e for k, e in events.items() if k not in superseded}
+
+    def screened_batches(self, decisions):
+        """Freeze the route, sampling settings and candidate membership behind decisions."""
+        batches = {}
+        for uid in sorted({event["discovery"] for event in decisions.values()}):
+            batch = self.get("discovery/" + uid)
+            fields = ("route", "direction", "route_kind", "seed", "seeds", "oqo", "include_pulled", "eligibility_hash")
+            batches[uid] = {k: batch[k] for k in fields if k in batch}
+            batches[uid]["ids"] = sorted({r["id"] for r in batch["rows"]})
+        return batches
+
+    @staticmethod
+    def registered(record, scope):
+        return (scope in record.get("previous_registrations", []) or
+                (record.get("eligibility_hash") == scope and not record.get("screened")))
+
+    def current_records(self):
+        """Apply current screening to registered works without deleting earlier evidence."""
+        scope = self.eligibility_hash()
+        decisions = {}
+        for event in self.current_screening().values():
+            wid, decision = event["work_id"], event["decision"]
+            if decisions.setdefault(wid, decision) != decision:
+                raise Error("Conflicting screening decisions. Reconcile with screen --adjudicate.")
+        return {wid: record for wid, record in self.get("records").items()
+                if (decisions[wid] == "include" if wid in decisions else
+                    self.registered(record, scope))}
+
+    def eligibility_notice(self):
+        judged = {e["work_id"] for e in self.current_screening().values()}
+        registered = self.get("records")
+        pending = set(registered) - set(self.current_records()) - judged
+        earlier = any(e["work_id"] not in judged and e["work_id"] not in registered
+                      for e in self.screening_history().values())
+        if pending or earlier:
+            return ("Earlier or unversioned eligibility evidence was omitted. Re-register eligible known works "
+                    "with resolve, re-screen previous candidates under the current criteria and draw a new "
+                    "random pilot for precision when the original settings are unknown.")
+        return None
+
     def fingerprint(self):
-        return digest({k: self.get(k) for k in ("strategy", "protocol", "scope", "records")})
+        data = {k: self.get(k) for k in ("strategy", "protocol", "scope", "records")}
+        data["screening"] = self.current_screening()
+        data["screened_batches"] = self.screened_batches(data["screening"])
+        return digest(data)
 
     def snapshot(self, name, data):
         uid = uuid.uuid4().hex
+        if name == "discovery":
+            data = dict(data, eligibility_hash=self.eligibility_hash())
         self.put(f"{name}/{uid}", data)
         self.put("latest-" + name, {"id": uid, "at": now()})
         return uid

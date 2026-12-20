@@ -85,12 +85,11 @@ def compute_term_impact(run, start_hash, strategy, final, dev_hits, measure):
                          "development_only_here": dev_only})
     rows.sort(key=lambda r: (-r["records_only_here"], r["block"], r["term"]))
     suspects = [r for r in rows if r["records_only_here"] > 0 and not r["development_only_here"]]
-    top_share = round(sum(r["records_only_here"] for r in suspects[:5]) * 100 / final["count"], 1) if final["count"] else 0.0
     reading = (
         "No term adds unique records without also being the sole route to a development work."
         if not suspects else
         f"{len(suspects)} term(s) add unique records while being the sole route to 0 development works "
-        f"(top {min(len(suspects), 5)} account for {top_share}% of final count). Treat these as candidates to "
+        "(marginal losses can overlap across blocks). Treat these as candidates to "
         "inspect, not automatic cuts: keep terms that directly name an eligible protocol concept, tighten broad "
         "single words into phrases or proximity, and check dropped records with `sample --removed`."
     )
@@ -102,7 +101,7 @@ def compute_term_impact(run, start_hash, strategy, final, dev_hits, measure):
 
 def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use_cache=True):
     run.approved()
-    strategy, records = run.get("strategy"), run.get("records")
+    strategy, records = run.get("strategy"), run.current_records()
     start_hash = run.fingerprint()
     check(strategy)
     blocks, excludes = core(strategy), excluded(strategy)
@@ -124,13 +123,13 @@ def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use
             persisted = {}
     cache_stats = {"reused_lines": 0, "queried_lines": 0}
 
-    def measure(use=(), lims=None, ex=(), combine=None):
+    def measure(use=(), lims=None, ex=(), combine=None, *, paired=False, refresh=False):
         query = oql(list(use), lims, corpus, list(ex), combine)
-        if query in cache:
+        if not refresh and query in cache:
             return cache[query]
-        ckey = digest({"query": query, "include_pulled": api.include_pulled, "pulled_known": sorted(pulled_known)})
-        if use_cache and ckey in persisted:
-            entry = persisted[ckey]
+        ckey = digest({"version": 2, "query": query, "include_pulled": api.include_pulled, "pulled_known": sorted(pulled_known)})
+        entry = persisted.get(ckey)
+        if use_cache and not refresh and entry and (not paired or "opposite_count" in entry):
             unchecked = ids - set(entry.get("checked_ids") or [])
             extra = api.members(entry["oqo"], unchecked) if (entry["count"] and unchecked) else set()
             known_hits = (set(entry["hits"]) | extra) & ids
@@ -140,9 +139,12 @@ def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use
                 cache_stats["reused_lines"] += 1
                 cache[query] = {"oql": entry["oql"], "oqo": entry["oqo"], "count": entry["count"],
                                 "hits": sorted(known_hits), "warnings": entry.get("warnings", [])}
+                if paired:
+                    return cache[query], entry["opposite_count"]
                 return cache[query]
         parsed = api.validate(query)
-        check_translation(parsed["oqo"], corpus, expected_leaves(use, lims, ex), expected_tokens(use, lims, ex))
+        check_translation(parsed["oqo"], corpus, expected_leaves(use, lims, ex, combine),
+                          expected_tokens(use, lims, ex, combine))
         result = api.run(parsed["oql"])
         if normalize_query(result["oqo"]) != normalize_query(parsed["oqo"]):
             raise Error("The executed query differs from the validated query object.")
@@ -155,9 +157,22 @@ def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use
         cache_stats["queried_lines"] += 1
         cache[query] = {"oql": result["oql"], "oqo": result["oqo"], "count": result["count"],
                         "hits": sorted(hits), "warnings": warnings}
+        if paired:
+            other = api.run(result["oql"], include_pulled=not api.include_pulled)
+            if normalize_query(other["oqo"]) != normalize_query(result["oqo"]):
+                raise Error("OpenAlex changed the query when checking the opposite pulled view.")
+            persisted[ckey]["opposite_count"] = other["count"]
+            return cache[query], other["count"]
         return cache[query]
 
-    final = measure(blocks, limits, excludes, tree)
+    # Both counts belong to one cache entry and are refreshed as a pair.
+    for refresh in (False, True):
+        final, other = measure(blocks, limits, excludes, tree, paired=True, refresh=refresh)
+        matching = other - final["count"] if view == "exclude" else final["count"] - other
+        if matching >= 0:
+            break
+    else:
+        raise Error("OpenAlex returned inconsistent pulled counts twice. Retry eval --no-cache later.")
     hits = set(final["hits"])
     lines = {}
     for b in blocks:
@@ -209,13 +224,6 @@ def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use
         raise Error("A retrieved work failed a required clause in its own line. Repeat against the current index.")
     if start_hash != run.fingerprint():
         raise Error("Inputs changed during evaluation. Rerun with the current files.")
-    flip_key = digest({"pulled_flip": final["oql"], "include_pulled": not PULLED_VIEWS[view]})
-    if use_cache and flip_key in persisted and "flip_count" in persisted[flip_key]:
-        other = persisted[flip_key]["flip_count"]
-    else:
-        other = api.run(final["oql"], include_pulled=not PULLED_VIEWS[view])["count"]
-        persisted[flip_key] = {"at": now(), "flip_count": other}
-    matching = (other - final["count"]) if view == "exclude" else (final["count"] - other)
     out = {"at": now(), "input_hash": start_hash, "final": final, "lines": lines, "misses": missed,
            "sets": summary(records, hits), "strategy": strategy, "corpus": corpus,
            "ablation": "not run (quick evaluation)" if quick else "assessed", "ablation_notes": notes, "quick": quick,
@@ -252,9 +260,17 @@ def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use
                 "disproportionately dropping abstract-less records. Consider `rescue` or a no-abstract fallback branch."
             )
         out["abstract_stats"] = stats
-    if (run.root / "screening.json").is_file():
-        decisions = run.get("screening")
-        irrel_ids = sorted({e["work_id"] for e in decisions.values() if e.get("decision") == "exclude"} - set(records))
+    decisions = run.current_screening()
+    out["screening"] = decisions
+    out["screened_batches"] = run.screened_batches(decisions)
+    out["precision"] = precision(run, final["oqo"], final["count"])
+    notice = run.eligibility_notice()
+    if notice:
+        out["eligibility_notice"] = notice
+    if decisions:
+        protected = {k for k, r in run.get("records").items() if r["role"] in PROTECTED}
+        irrel_ids = sorted({e["work_id"] for e in decisions.values() if e["decision"] == "exclude"}
+                           - set(records) - protected)
         if irrel_ids:
             irrel_hits = sorted(api.members(final["oqo"], set(irrel_ids))) if final["count"] else []
             out["irrelevant"] = {
@@ -263,6 +279,8 @@ def evaluate(run, api, abstract_stats=False, quick=False, term_impact=False, use
                 "match_rate": round(len(irrel_hits) / len(irrel_ids), 4),
                 "hits": irrel_hits,
             }
+    if start_hash != run.fingerprint():
+        raise Error("Inputs changed during evaluation. Rerun with the current files.")
     trimmed = dict(sorted(persisted.items(), key=lambda kv: kv[1].get("at", ""))[-MAX_CACHE:])
     write(cache_path, {"updated_at": now(), "entries": trimmed})
     out["independence"] = independence(run, records)
@@ -331,20 +349,28 @@ def term_counts(run, api, block_id=None):
     return dict(data, snapshot=uid)
 
 
-def evidence(result):
+def reviewed_fields(result):
     def signature(line):
-        return {"oqo": normalize_query(line["oqo"]), "hits": line["hits"],
+        return {"oqo": normalize_query(line["oqo"]), "hits": line["hits"], "count": line["count"],
                 "warnings": normalize_warnings(line["warnings"])}
-    return digest({"inputs": result["input_hash"], "final": signature(result["final"]),
-                   "lines": {k: signature(v) for k, v in result["lines"].items()}})
+    return {"inputs": result["input_hash"], "final": signature(result["final"]),
+            "lines": {k: signature(v) for k, v in result["lines"].items()},
+            **{k: result.get(k) for k in ("pulled", "abstract_stats", "screening", "precision", "irrelevant")}}
+
+
+def evidence(result):
+    return digest(reviewed_fields(result))
 
 
 def save_eval(run, data):
     previous = run.latest("evaluations")[1] if (run.root / "latest-evaluations.json").exists() else None
     if previous:
         new, old = set(data["final"]["hits"]), set(previous["final"]["hits"])
+        checked = new | set(data["misses"])
+        earlier = old | set(previous["misses"])
         data["change"] = {"previous_at": previous["at"], "count_delta": data["final"]["count"] - previous["final"]["count"],
-                          "gained": sorted(new - old), "lost": sorted(old - new)}
+                          "gained": sorted((new - old) & earlier), "lost": sorted((old - new) & checked),
+                          "newly_checked": sorted(checked - earlier)}
     return run.snapshot("evaluations", data)
 
 
@@ -386,31 +412,46 @@ def precision(run, final_oqo, count):
     """Share of eligible records in screened random samples of exactly this search, with 95% Wilson
     intervals, counting 'unclear' as ineligible (strict) and as eligible (lenient)."""
     folder = run.root / "discovery"
-    screening = run.get("screening") if (run.root / "screening.json").is_file() else {}
+    screening = run.current_screening()
+    scope = run.eligibility_hash()
+    include_pulled = PULLED_VIEWS[pulled_view(run.get("strategy"))]
     target = normalize_query(final_oqo)
-    decisions, matching, stale = [], [], 0
+    matching, stale, unverified = set(), 0, 0
     for p in sorted(folder.glob("*.json")) if folder.is_dir() else []:
         batch = json.loads(p.read_text(encoding="utf-8"))
         if batch.get("route") != "sample":
             continue
+        if not batch.get("eligibility_hash") or type(batch.get("include_pulled")) is not bool:
+            unverified += 1
+            continue
         oqo = {k: v for k, v in (batch.get("oqo") or {}).items() if k not in SAMPLE_KEYS}
-        if normalize_query(oqo) != target:
+        if (normalize_query(oqo) != target or batch.get("eligibility_hash") != scope
+                or batch.get("include_pulled") is not include_pulled):
             stale += 1
             continue
-        matching.append(p.stem)
-        decisions += [e["decision"] for k, e in screening.items() if k.startswith(p.stem + "/")]
+        matching.add(p.stem)
+    by_id = {}
+    for event in screening.values():
+        if event["discovery"] in matching:
+            wid, decision = event["work_id"], event["decision"]
+            if by_id.setdefault(wid, decision) != decision:
+                raise Error("Conflicting pilot decisions. Reconcile with screen --adjudicate.")
+    decisions = list(by_id.values())
     n = len(decisions)
+    stats = {"screened": n, "samples": len(matching), "samples_of_earlier_strategies": stale}
+    if unverified:
+        stats["unverified_samples"] = unverified
+        stats["warning"] = (f"Omitted {unverified} random sample(s) missing eligibility or pulled settings. "
+                            "Draw and screen a new pilot to measure current precision.")
     if not n:
-        return {"screened": 0, "samples": len(matching), "samples_of_earlier_strategies": stale,
-                "note": "No screened random sample of this exact search: run `sample --from-strategy` and screen it."}
+        return dict(stats, note="No screened random sample of this exact search. Run `sample --from-strategy` and screen it.")
     inc, unc = decisions.count("include"), decisions.count("unclear")
 
     def view(eligible):
         lo, hi = wilson(eligible, n)
         return {"eligible": eligible, "precision": round(eligible / n, 4), "ci95": [lo, hi],
                 "estimated_eligible_records": [round(lo * count), round(eligible / n * count), round(hi * count)]}
-    return {"screened": n, "include": inc, "unclear": unc, "exclude": decisions.count("exclude"),
-            "samples": len(matching), "samples_of_earlier_strategies": stale,
+    return {**stats, "include": inc, "unclear": unc, "exclude": decisions.count("exclude"),
             "strict": view(inc), "lenient": view(inc + unc)}
 
 
@@ -459,9 +500,16 @@ def earlier_counts(run, uid):
     return out
 
 
+def current_inputs(run, evaluation):
+    """An unscreened draw can change pilot totals without changing any decision."""
+    final = evaluation["final"]
+    return (evaluation["input_hash"] == run.fingerprint()
+            and evaluation.get("precision") == precision(run, final["oqo"], final["count"]))
+
+
 def review(run, path):
     uid, current = run.latest("evaluations")
-    if current["input_hash"] != run.fingerprint():
+    if not current_inputs(run, current):
         raise Error("Evaluate the updated workspace before reviewing.")
     if current.get("quick"):
         raise Error("The latest evaluation was --quick and has no ablation lines. Run eval without --quick, then review.")
@@ -510,12 +558,14 @@ def pulled_text(p):
 def report(run, api):
     review_id, critic = run.latest("reviews")
     _, last = run.latest("evaluations")
-    if critic["evidence"] != evidence(last) or last["input_hash"] != run.fingerprint():
+    if critic["evidence"] != evidence(last) or not current_inputs(run, last):
         raise Error("The critique is stale. Evaluate and review the current strategy.")
     fresh = evaluate(run, api, abstract_stats="abstract_stats" in last, use_cache=False)
     uid = save_eval(run, fresh)
     if critic["evidence"] != evidence(fresh):
-        raise Error("Live validation changed the retrieval evidence. Review the new evaluation.")
+        before, after = reviewed_fields(last), reviewed_fields(fresh)
+        changed = ", ".join(k for k in after if after[k] != before[k])
+        raise Error(f"Live validation changed the retrieval evidence ({changed}). Review the new evaluation.")
     query = fresh["final"]
     scope = run.scope_data()
     audit = ["# OpenAlex search audit", "", scope["protocol"]["question"], "",
@@ -546,7 +596,9 @@ def report(run, api):
               "A set with zero resolved works supplies no recall estimate. Intervals are 95% Wilson score",
               "intervals; with only a few known works they are wide, and they describe the known works only.",
               ""]
-    records = run.get("records")
+    records = run.current_records()
+    if fresh.get("eligibility_notice"):
+        audit.extend([fresh["eligibility_notice"], ""])
     exposed = exposed_holdouts(run, records)
     post = None
     if exposed:
@@ -566,7 +618,10 @@ def report(run, api):
         audit += ["", "Exposed works: " + ", ".join(exposed), ""]
     else:
         audit += ["## Holdout exposure", "", "No validation or benchmark result had been shown in an earlier delivery.", ""]
-    seen_holdouts = sorted(discovered_ids(run) & {k for k, v in records.items() if v["role"] in PROTECTED})
+    disclosed = discovered_ids(run)
+    discovered = disclosed | {wid for path in (run.root / "discovery").glob("*.json")
+                              for wid in run.get("discovery/" + path.stem).get("protected_hits", [])}
+    seen_holdouts = sorted(disclosed & {k for k, v in records.items() if v["role"] in PROTECTED})
     audit += ["", "## Holdout selection and blinding", "",
               "Local validation and benchmark roles are protected from intermediate CLI output and mining, "
               "not from an agent with filesystem access. A local holdout is not necessarily blinded."]
@@ -574,9 +629,11 @@ def report(run, api):
         audit += ["Known holdouts previously returned in this workspace's discovery batches: "
                   + ", ".join(seen_holdouts) + ". These are not blinded to the development agent."]
     audit += ["For separate-context validation use holdout-split and holdout-score in an isolated reviewer workspace.", ""]
-    prec = precision(run, query["oqo"], query["count"])
+    prec = fresh["precision"]
     audit += ["## Precision", "", "From screened random samples of exactly this search (`sample --from-strategy`). "
               + precision_text(prec), ""]
+    if prec.get("warning"):
+        audit.extend([prec["warning"], ""])
     estimate = capture.capture_recapture(run)   # diagnostic: archived in validation.json, not shown in the audit
     audit += ["## Missed works", ""]
     audit += [f"- {wid} — {', '.join(reasons)}" for wid, reasons in fresh["misses"].items()] or ["No resolved known works missed."]
@@ -615,12 +672,13 @@ def report(run, api):
         write(stage / "prisma-s.json", {"guideline": prisma.CITATION, "items": checklist})
         (stage / "audit.md").write_text("\n".join(audit), encoding="utf-8")
         write(stage / "validation.json", {"evaluation_id": uid, "review_id": review_id, "evaluation": fresh,
-                                          "records": run.get("records"), "scope": scope, "review": critic,
+                                          "records": records, "scope": scope, "review": critic,
                                           "history": history, "scope_approval": run.get("scope"),
-                                          "screening": run.get("screening") if (run.root / "screening.json").is_file() else {},
+                                          "screening": fresh["screening"], "disclosed_ids": sorted(disclosed),
+                                          "discovery_ids": sorted(discovered), "build_usd_reported": run.logged_usd(),
                                           "post_exposure": post, "discovery_exposed_holdouts": seen_holdouts,
                                           "precision": prec, "capture_recapture": estimate})
-        if run.fingerprint() != fresh["input_hash"]:
+        if not current_inputs(run, fresh):
             raise Error("Inputs changed before delivery.")
         os.replace(stage, dest)
     # This audit reveals holdout retrieval. Record it outside the input fingerprint, so the

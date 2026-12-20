@@ -3,7 +3,9 @@ import csv
 import hashlib
 import json
 import math
+import os
 import sqlite3
+import tempfile
 from pathlib import Path
 
 from .api import PULLED_VIEWS, Error, normalize_query, now, subquery, work_id
@@ -94,6 +96,63 @@ def render(db, folder, complete):
                 rf.write(ris("PB", r["publisher"]))
             rf.write("ER  - \n\n")
     return {p.name: sha256(p) for p in paths}
+
+
+def check_jsonl(path, expected_hash, expected_count, on_record=None):
+    """Hash and count the exact lines consumed, including when collecting references."""
+    h = hashlib.sha256()
+    count = 0
+    with path.open("rb") as stream:
+        for line in stream:
+            h.update(line)
+            count += 1
+            if on_record:
+                on_record(json.loads(line))
+    if count != expected_count or h.hexdigest() != expected_hash:
+        raise Error("Export JSONL hash or record count differs from the manifest.")
+
+
+def verified_export(folder, report, rescue=False, *, on_record=None, all_formats=False):
+    """Return a verified publication, or None if no completed export exists."""
+    path = folder / "export-manifest.json"
+    state = checkpoint_state(folder)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+        if data is None or data["complete"] is False:
+            if (state and state["complete"]) or (folder / "results.jsonl").exists():
+                raise Error("Publication interrupted.")
+            return None
+        if data["complete"] is not True or data["report"] != report or data.get("rescue", False) != rescue:
+            raise Error("Unexpected export manifest.")
+        if state and (not state["complete"] or state["report"] != report
+                      or state["received"] != data["received"]
+                      or ("query_hash" in state and data.get("query_hash", state["query_hash"]) != state["query_hash"])):
+            raise Error("Export manifest and checkpoint disagree.")
+        if data.get("version") == 2 and not all(k in data for k in ("query_hash", "usage", "at")):
+            raise Error("Incomplete export manifest.")
+        files = data["files"]
+        check_jsonl(folder / "results.jsonl", files["results.jsonl"], data["unique_records"], on_record)
+        if all_formats:
+            for name in ("results.csv", "results.ris"):
+                if sha256(folder / name) != files[name]:
+                    raise Error(f"Unexpected hash for {name}.")
+        return data
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        command = f"export --report {report}" + (" --rescue" if rescue else "")
+        raise Error(f"Cannot verify the completed export. Rerun `{command}` to regenerate it "
+                    "from the SQLite checkpoint.") from exc
+
+
+def publish_files(db, folder, complete, unique):
+    """Stage output beside its destination. An interrupted replacement can be retried locally."""
+    with tempfile.TemporaryDirectory(dir=folder) as temp:
+        stage = Path(temp)
+        files = render(db, stage, complete)
+        name = "results.jsonl" if complete else "results.partial.jsonl"
+        check_jsonl(stage / name, files[name], unique)
+        for name in files:
+            os.replace(stage / name, folder / name)
+    return files
 
 
 def delivered(run, report_id=None):
@@ -203,6 +262,8 @@ def estimate(run, api, report_id=None, rescue=False):
     state = checkpoint_state(folder)
     if state and state.get("query_hash", query_hash(queries)) != query_hash(queries):
         state = None   # belongs to an earlier query; export will refuse to resume it
+    elif state and state["complete"]:
+        verified_export(folder, dest.name, rescue, all_formats=True)
     parts, changed_any = [], False
     for i, q in enumerate(queries):
         if "ids" in q:
@@ -245,6 +306,19 @@ def estimate(run, api, report_id=None, rescue=False):
     }
 
 
+def received_by_query(state, queries):
+    """Recover the split for older checkpoints when the saved counters allow it."""
+    if "received_by_query" in state:
+        return state["received_by_query"]
+    if len(queries) == 1 or not state.get("query_index"):
+        return {queries[0]["label"]: state["received"]}
+    if len(queries) == 2 and not state["complete"] and "received_in_query" in state:
+        current = state["received_in_query"]
+        return {queries[0]["label"]: state["received"] - current, queries[1]["label"]: current}
+    # Completed legacy two-direction checkpoints reset received_in_query on the final page.
+    return {}
+
+
 def export(run, api, report_id=None, max_pages=None, rescue=False):
     dest, archive, queries, folder = target(run, report_id, rescue)
     api.include_pulled = PULLED_VIEWS[pulled_view(archive["evaluation"]["strategy"])]
@@ -262,8 +336,15 @@ def export(run, api, report_id=None, max_pages=None, rescue=False):
         db.close()
         raise Error(f"{folder} holds a checkpoint for a different query (for example an earlier rescue direction). "
                     "Move or delete that folder, then rerun export.")
+    state["received_by_query"] = received_by_query(state, queries)
     error, pages_now = None, 0
+    existing = None
     try:
+        if state["complete"]:
+            try:
+                existing = verified_export(folder, dest.name, rescue, all_formats=True)
+            except Error:
+                pass   # Rebuild missing or corrupt files from the completed checkpoint.
         while not state["complete"]:
             if max_pages is not None and pages_now >= max_pages:
                 error = f"Stopped after --max-pages {max_pages}; rerun export to resume."
@@ -278,6 +359,8 @@ def export(run, api, report_id=None, max_pages=None, rescue=False):
                         "next_cursor": str(start + PAGE_SIZE) if start + PAGE_SIZE < len(q["ids"]) else None}
             else:
                 page = api.page(q["oqo"], cursor)
+                if page.get("query_verified") is False:
+                    raise Error("OpenAlex omitted the executed query object. Page not saved. Rerun export to resume.")
             nxt = page["next_cursor"]
             if nxt and (nxt == cursor or (nxt if index == 0 else f"{index}:{nxt}") in state["seen_cursors"]):
                 raise Error("Repeated cursor; export stopped to prevent an infinite loop.")
@@ -286,11 +369,14 @@ def export(run, api, report_id=None, max_pages=None, rescue=False):
             label = queries[index]["label"]
             by_query = dict(state.get("counts_by_query", {}))
             by_query[label] = sorted({*by_query.get(label, []), page["count"]})
+            received = dict(state["received_by_query"])
+            received[label] = received.get(label, 0) + len(page["rows"])
             last = nxt is None and index + 1 == len(queries)
-            new = {**state, "pages": state["pages"] + 1, "received": state["received"] + len(page["rows"]),
+            new = {**state, "version": 2, "received_by_query": received,
+                   "pages": state["pages"] + 1, "received": state["received"] + len(page["rows"]),
                    "cursor": nxt if nxt is not None or last else "*", "complete": last,
                    "query_index": index + 1 if nxt is None and not last else index,
-                   "received_in_query": 0 if nxt is None else state.get("received_in_query", 0) + len(page["rows"]),
+                   "received_in_query": 0 if nxt is None else received[label],
                    "counts": sorted({*state["counts"], page["count"]}) if len(queries) == 1 else state["counts"],
                    "counts_by_query": by_query, "seen_cursors": [*state["seen_cursors"], seen_key], "query_hash": qhash}
             with db:
@@ -302,24 +388,46 @@ def export(run, api, report_id=None, max_pages=None, rescue=False):
     except (Error, KeyboardInterrupt) as exc:
         error = str(exc) or "Interrupted"
     finally:
-        unique = db.execute("select count(*) from records").fetchone()[0]
-        files = render(db, folder, state["complete"])
-        db.close()
+        try:
+            unique = db.execute("select count(*) from records").fetchone()[0]
+            if existing and existing["unique_records"] == unique and existing.get("query_hash", qhash) == qhash:
+                files = existing["files"]
+            else:
+                files = publish_files(db, folder, state["complete"], unique)
+        finally:
+            db.close()
     validated = sum(q["count"] for q in queries)
     single = len(queries) == 1
+    received = state["received_by_query"]
+    discrepancies = {}
+    if state["complete"]:
+        for q in queries:
+            label = q["label"]
+            observed = state["counts"] if single else state.get("counts_by_query", {}).get(label, [])
+            if label in received:
+                discrepancies[label] = any(c != received[label] for c in [q["count"], *observed])
+        discrepancy = (state["received"] != validated or any(discrepancies.values())
+                       or (single and unique != validated))
+        if not discrepancy and len(discrepancies) < len(queries):
+            discrepancy = None  # Legacy checkpoint without separate direction counts.
+    else:
+        discrepancy = None
     manifest = {
-        "at": now(), "report": dest.name, "rescue": rescue,
+        "version": 2, "at": now(), "report": dest.name, "rescue": rescue, "query_hash": qhash,
         "oql": queries[0]["oql"] if single else [q["oql"] for q in queries],
         "include_pulled": api.include_pulled, "complete": state["complete"],
         "error": error, "pages": state["pages"], "received": state["received"], "unique_records": unique,
         "validated_count": validated, "counts_seen_while_paging": state["counts"] if single else state.get("counts_by_query", {}),
-        "count_discrepancy": (any(c != unique for c in [validated, *state["counts"]]) if single else None)
-                             if state["complete"] else None,
+        "received_by_query": received, "count_discrepancy_by_query": discrepancies,
+        "count_discrepancy": discrepancy,
         "duplicates_across_queries": (state["received"] - unique) if not single and state["complete"] else None,
         "workspace_changed_since_report": run.fingerprint() != archive["evaluation"]["input_hash"],
         "files": files, "usage": {"credits_reported": api.credits, "usd_reported": round(api.cost_usd, 6)},
         "note": "Cursor traversal of a changing index, not a historical snapshot. CSV formula-like cells are "
                 "escaped; original values are in JSONL. Abstracts and metadata may be incomplete.",
     }
-    write(folder / "export-manifest.json", manifest)
+    if existing and existing.get("version") == 2 and existing["files"] == files:
+        manifest.update(at=existing["at"], usage=existing["usage"])
+    if manifest != existing:
+        write(folder / "export-manifest.json", manifest)
     return dict(manifest, directory=str(folder))

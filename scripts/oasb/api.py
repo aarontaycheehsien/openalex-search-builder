@@ -288,8 +288,10 @@ class API:
             raise Error("Cursor response lacks a count, results or next_cursor; completion cannot be established.")
         if echo.get("oqo") and normalize_query(echo["oqo"]) != normalize_query(oqo):
             raise Error("OpenAlex executed a different query object during paging.")
+        # Some responses may omit x_query. Keep the distinction between the
+        # requested query and the executed one visible to callers.
         return {"count": meta["count"], "rows": rows, "next_cursor": meta["next_cursor"],
-                "oql": echo.get("oql"), "oqo": echo.get("oqo") or oqo}
+                "oql": echo.get("oql"), "oqo": echo.get("oqo"), "query_verified": bool(echo.get("oqo"))}
 
     def vocabulary(self, entity, query, size=10):
         """Look up OpenAlex keywords or topics for vocabulary brainstorming."""

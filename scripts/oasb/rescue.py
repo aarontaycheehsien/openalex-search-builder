@@ -15,7 +15,7 @@ import math
 import re
 
 from .api import PULLED_VIEWS, Error, check_translation, normalize_query, now, work_id
-from .export import PAGE_SIZE, USD_PER_CREDIT, delivered, request_cost
+from .export import PAGE_SIZE, USD_PER_CREDIT, delivered, request_cost, verified_export
 from .records import DEVELOPMENT
 from .store import write
 from .strategy import pulled_view, rescue_expectation, rescue_gate, rescue_oql
@@ -53,32 +53,33 @@ def slow_advice(direction, done, estimate):
 
 
 def export_source(run, dest):
-    """The complete primary export of this report, if there is one: its records hold referenced_works."""
+    """Read references only from a verified primary export, if one exists."""
     folder = run.root / "exports" / dest.name
-    manifest = folder / "export-manifest.json"
-    if not manifest.is_file():
+    lists = {}
+
+    def collect(record):
+        wid = work_id(record)
+        if wid in lists:
+            raise Error("Repeated Work ID in completed export.")
+        lists[wid] = [r.rsplit("/", 1)[-1].upper() for r in record.get("referenced_works") or []]
+
+    data = verified_export(folder, dest.name, on_record=collect)
+    if data is None:
         return None
-    data = json.loads(manifest.read_text(encoding="utf-8"))
-    if data.get("report") != dest.name or data.get("rescue") or not data.get("complete") \
-            or not (folder / "results.jsonl").is_file():
-        return None
-    return folder / "results.jsonl"
+    return lists, {"from": "export", "file": str((folder / "results.jsonl").relative_to(run.root)),
+                   "sha256": data["files"]["results.jsonl"], "pages": 0}
 
 
 def reference_lists(run, api, dest, final_oqo):
     """{work ID: matched references} for every delivered work, from the export or by paging the search."""
     source = export_source(run, dest)
     if source:
-        lists = {}
-        with source.open(encoding="utf-8") as f:
-            for line in f:
-                record = json.loads(line)
-                lists[work_id(record)] = [r.rsplit("/", 1)[-1].upper() for r in record.get("referenced_works") or []]
-        digest = hashlib.sha256(source.read_bytes()).hexdigest()
-        return lists, {"from": "export", "file": str(source.relative_to(run.root)), "sha256": digest, "pages": 0}
+        return source
     lists, cursor, pages, seen = {}, "*", 0, set()
     while cursor:
         page = api.page(final_oqo, cursor, PAGE_SIZE, select="id,referenced_works")
+        if page.get("query_verified") is False:
+            raise Error("OpenAlex omitted the executed query object while reading delivered reference lists.")
         if page["next_cursor"] and (page["next_cursor"] == cursor or page["next_cursor"] in seen):
             raise Error("Repeated cursor while reading the delivered works' reference lists.")
         seen.add(cursor)
@@ -151,18 +152,16 @@ def unlinked_references(api, records):
     return lines
 
 
-def estimate(run, api, dest, final_oqo, strategy, direction, method, min_links=1, keywords_gate=False):
-    """Expected credits for a rescue, without running it. The reference pass is exact when an export exists."""
-    parts, total = [], 0
+def estimate(run, api, dest, final_oqo, strategy, direction, method, min_links=1, keywords_gate=False,
+             *, topics=None, resolved_count=0):
+    """Estimate the shared abstract count once, then the costs specific to each direction."""
+    abstract_credits, _ = request_cost(final_oqo, None)
+    parts, total = [], abstract_credits
     for part in DIRECTIONS[direction]:
         if part == "cited-by" and method == "references":
             source = export_source(run, dest)
             if source:
-                with source.open(encoding="utf-8") as f:
-                    lists = {}
-                    for line in f:
-                        record = json.loads(line)
-                        lists[work_id(record)] = [r.rsplit("/", 1)[-1].upper() for r in (record.get("referenced_works") or [])]
+                lists, _ = source
                 delivered_ids = set(lists)
                 cite_counts = Counter(r for v in lists.values() for r in set(v) if r not in delivered_ids)
                 cited = sum(1 for c in cite_counts.values() if c >= min_links)
@@ -173,25 +172,27 @@ def estimate(run, api, dest, final_oqo, strategy, direction, method, min_links=1
                 cited = delivered_count * REFS_PER_WORK
                 if min_links > 1:
                     cited = max(1, cited // (min_links * 2))
-                per_page, _ = request_cost(final_oqo, None)
-                paging = math.ceil(delivered_count / PAGE_SIZE) * per_page
+                paging = max(1, math.ceil(delivered_count / PAGE_SIZE)) * abstract_credits
                 basis = f"no export: paging the delivered search, and about {REFS_PER_WORK} cited works per delivered work"
             lookups = math.ceil(cited / LOOKUP)
-            gate = math.ceil(cited * NO_ABSTRACT_SHARE / LOOKUP) * 10
+            gate = math.ceil(cited * NO_ABSTRACT_SHARE / LOOKUP) * (1 if topics else 10)
             credits = paging + lookups + gate
             parts.append({"direction": part, "method": "references", "min_links": min_links,
                           "paging_credits": paging, "cited_works": cited,
                           "lookup_credits": lookups, "gate_credits_estimate": gate, "credits": credits, "basis": basis
                           + f"; gate cost assumes {NO_ABSTRACT_SHARE:.0%} of cited works lack an abstract"})
         else:
-            parsed = api.validate(rescue_oql(strategy, direction=part, keywords_gate=keywords_gate))
+            parsed = api.validate(rescue_oql(strategy, direction=part, topics=topics, keywords_gate=keywords_gate))
             check = parsed.get("check") or {}
-            credits = (check.get("cost") or {}).get("credits")
+            execution, basis = request_cost(parsed["oqo"], check)
+            membership = math.ceil(resolved_count / LOOKUP) * execution
+            credits = execution + membership
             parts.append({"direction": part, "method": "walk", "credits": credits, "time_estimate": check.get("estimate"),
-                          "basis": "OpenAlex's cost check for one execution (exporting re-runs it for every page)"})
-            credits = credits or 0
+                          "query_credits": execution, "known_work_credits": membership,
+                          "basis": basis + ". Known-work checks assume a nonempty result."})
         total += credits
-    return {"report": dest.name, "estimate": True, "parts": parts, "estimated_credits": total,
+    return {"report": dest.name, "estimate": True, "parts": parts, "abstract_count_credits": abstract_credits,
+            "estimated_credits": total,
             "estimated_usd": round(total * USD_PER_CREDIT, 4),
             "note": "Nothing was run. Single-work lookups (reference lines) are free and not counted."}
 
@@ -215,20 +216,15 @@ def rescue(run, api, report_id=None, direction="cited-by", topics=None, method="
     api.include_pulled = PULLED_VIEWS[pulled_view(strategy)]   # the delivered search's view
     corpus = strategy.get("corpus", "core")
     final_count = ev["final"]["count"]
+    # Very old reports lack this key. An empty snapshot is a real seedless delivery.
+    records = archive["records"] if "records" in archive else run.get("records")
+    resolved_ids = {k for k, v in records.items() if v.get("work")}
     if estimate_only:
         return estimate(run, api, dest, final_oqo, strategy, direction, method,
-                        min_links=min_links, keywords_gate=keywords_gate)
+                        min_links=min_links, keywords_gate=keywords_gate, topics=topics, resolved_count=len(resolved_ids))
     if final_count > MAX_SET_WORKS and method == "walk":
         raise Error(f"Delivered query has {final_count:,} works, exceeding OpenAlex's {MAX_SET_WORKS:,}-work set limit.")
 
-    # Missing-abstract share of the delivered Boolean query
-    no_abs_oqo = dict(final_oqo, filter_rows=[*final_oqo.get("filter_rows", []),
-                                              {"column_id": "has_abstract", "value": False}])
-    final_no_abs = api.run(no_abs_oqo)["count"]
-    final_no_abs_pct = round(100 * final_no_abs / final_count, 1) if final_count else 0.0
-
-    records = archive.get("records") or run.get("records")
-    resolved_ids = {k for k, v in records.items() if v.get("work")}
     dev_ids = {k for k, v in records.items() if v.get("role") in DEVELOPMENT and v.get("work")}
     final_hits = set(ev["final"]["hits"])
 
@@ -243,6 +239,12 @@ def rescue(run, api, report_id=None, direction="cited-by", topics=None, method="
                                 keywords_gate=keywords_gate)
             entry["hits"] = sorted(api.members(entry["oqo"], resolved_ids)) if (entry["count"] and resolved_ids) else []
         queries.append(entry)
+
+    # Check reusable files before charging for the missing-abstract share.
+    no_abs_oqo = dict(final_oqo, filter_rows=[*final_oqo.get("filter_rows", []),
+                                              {"column_id": "has_abstract", "value": False}])
+    final_no_abs = api.run(no_abs_oqo)["count"]
+    final_no_abs_pct = round(100 * final_no_abs / final_count, 1) if final_count else 0.0
 
     rescue_hits = set().union(*(set(q["hits"]) for q in queries))
     dev_rescued = sorted((rescue_hits - final_hits) & dev_ids)
@@ -274,6 +276,9 @@ def rescue(run, api, report_id=None, direction="cited-by", topics=None, method="
     gate = f"topic:{','.join(topics)}" if topics else ("any-block-keywords" if keywords_gate else "any-block")
     warnings = [w for q in queries for w in q["warnings"]]
     notes = []
+    if "records" not in archive:
+        notes.append("Legacy report has no archived records. Known-work diagnostics and unlinked references "
+                     "use the current workspace records.")
     if any(q["method"] == "references" for q in queries):
         notes.append(LINK_NOTE)
     if not single:
